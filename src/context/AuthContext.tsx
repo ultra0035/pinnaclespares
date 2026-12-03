@@ -1,6 +1,7 @@
 import React, { createContext, useContext, useState, useEffect, useCallback } from 'react';
 import type { StaffUser, UserRole } from '../types';
 import { apiRequest, setAuthToken, setUnauthorizedHandler } from '../lib/api';
+import { resetRealtimeClient } from '../lib/realtime';
 
 interface AuthContextValue {
   user: StaffUser | null;
@@ -18,6 +19,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [user, setUser] = useState<StaffUser | null>(null);
 
   const logout = useCallback(() => {
+    resetRealtimeClient();
     setAuthToken(null);
     setUser(null);
   }, []);
@@ -27,6 +29,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, [logout]);
 
   const login = useCallback(async (email: string, password: string) => {
+    resetRealtimeClient();
     const res = await apiRequest<{ token: string; user: StaffUser }>('/auth/login', {
       method: 'POST',
       body: { email, password },

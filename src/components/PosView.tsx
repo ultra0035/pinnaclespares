@@ -16,6 +16,7 @@ import {
 import { apiRequest } from '../lib/api';
 import { computeItemUnitPrice, formatDateTime, formatQty, formatRand, roundMoney } from '../lib/format';
 import { useAuth } from '../context/AuthContext';
+import { useRealtimeSignal } from '../hooks/useNeonRealtime';
 import type { Customer, SaleDetail, SaleSummary, StockItem } from '../types';
 import { ReceiptPrintModal } from './ReceiptPrintModal';
 import type { PrintFormat } from './ReceiptPrintModal';
@@ -105,6 +106,22 @@ export function PosView({ initialQuoteId, onClearInitialQuote }: PosViewProps) {
       ]);
       setItems(itemRes.items);
       setCustomers(custRes.customers);
+      const itemById = new Map(itemRes.items.map((i) => [i.id, i]));
+      setCart((prev) =>
+        prev.map((line) => {
+          const fresh = itemById.get(line.item_id);
+          return fresh
+            ? {
+                ...line,
+                on_hand: fresh.on_hand,
+                sell_price: fresh.sell_price,
+                promo_price: fresh.promo_price,
+                bulk_tiers_enabled: fresh.bulk_tiers_enabled,
+                price_tiers: fresh.price_tiers,
+              }
+            : line;
+        })
+      );
     } catch {
       // handled on action
     }
@@ -113,6 +130,8 @@ export function PosView({ initialQuoteId, onClearInitialQuote }: PosViewProps) {
   useEffect(() => {
     loadMasterData();
   }, [loadMasterData]);
+
+  useRealtimeSignal('stock_live', { onUpdate: loadMasterData });
 
   // Auto-focus item search box on mount
   useEffect(() => {

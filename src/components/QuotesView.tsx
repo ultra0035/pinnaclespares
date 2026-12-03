@@ -3,6 +3,7 @@ import { Search, Printer, ExternalLink, Ban, X, Plus } from 'lucide-react';
 import { apiRequest } from '../lib/api';
 import { formatDateTime, formatRand } from '../lib/format';
 import { useAuth } from '../context/AuthContext';
+import { useRealtimeSignal } from '../hooks/useNeonRealtime';
 import type { Customer, SaleDetail, SaleSummary } from '../types';
 import { ReceiptPrintModal } from './ReceiptPrintModal';
 
@@ -29,8 +30,8 @@ export function QuotesView({ onOpenQuoteInPos, onNewQuote }: QuotesViewProps) {
   const [voidReason, setVoidReason] = useState('');
   const [voiding, setVoiding] = useState(false);
 
-  const loadSales = useCallback(async () => {
-    setLoading(true);
+  const loadSales = useCallback(async (silent = false) => {
+    if (!silent) setLoading(true);
     setError('');
     try {
       const params = new URLSearchParams();
@@ -44,7 +45,7 @@ export function QuotesView({ onOpenQuoteInPos, onNewQuote }: QuotesViewProps) {
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Failed to load quotes & sales.');
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
   }, [q, status, customerId, dateFrom, dateTo]);
 
@@ -55,9 +56,15 @@ export function QuotesView({ onOpenQuoteInPos, onNewQuote }: QuotesViewProps) {
   }, []);
 
   useEffect(() => {
-    const t = setTimeout(loadSales, 150);
+    const t = setTimeout(() => loadSales(false), 150);
     return () => clearTimeout(t);
   }, [loadSales]);
+
+  const handleRealtimeRefresh = useCallback(() => {
+    loadSales(true);
+  }, [loadSales]);
+
+  useRealtimeSignal('sales_live', { onUpdate: handleRealtimeRefresh });
 
   const handlePrint = async (saleId: number) => {
     try {

@@ -53,3 +53,31 @@ export async function apiRequest<T>(
   }
   return data as T;
 }
+
+export async function apiUpload<T>(path: string, file: File): Promise<T> {
+  const formData = new FormData();
+  formData.append('file', file);
+
+  const headers: Record<string, string> = {
+    Accept: 'application/json',
+  };
+  if (inMemoryToken) {
+    headers.Authorization = `Bearer ${inMemoryToken}`;
+  }
+
+  const res = await fetch(`/api${path}`, {
+    method: 'POST',
+    headers,
+    body: formData,
+  });
+
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    if (res.status === 401 && onUnauthorizedCallback) {
+      onUnauthorizedCallback();
+    }
+    throw new ApiError(data?.error || `Upload failed (${res.status})`, res.status);
+  }
+  return data as T;
+}
+

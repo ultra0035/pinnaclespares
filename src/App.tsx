@@ -16,6 +16,7 @@ import {
   X,
 } from 'lucide-react';
 import { AuthProvider, useAuth } from './context/AuthContext';
+import { useRealtimeStatus } from './hooks/useNeonRealtime';
 import { LoginView } from './components/LoginView';
 import { DashboardView } from './components/DashboardView';
 import { PosView } from './components/PosView';
@@ -99,6 +100,7 @@ function resolveRouteFromPathname(rawPath: string): ResolvedRoute {
 
 function WorkspaceShell() {
   const { user, logout, hasRole } = useAuth();
+  const realtimeStatus = useRealtimeStatus();
   const [pathname, setPathname] = useState<string>(() =>
     typeof window !== 'undefined' ? window.location.pathname : '/dashboard'
   );
@@ -166,7 +168,38 @@ function WorkspaceShell() {
         <div className="px-5 py-5 border-b border-white/10 flex items-center justify-between">
           <div>
             <div className="text-base font-bold tracking-tight text-white">Pinnacle Spares</div>
-            <div className="text-[11px] text-white/60 mt-0.5">Strijdom Park · Till 1</div>
+            <div className="text-[11px] text-white/60 mt-0.5 flex items-center gap-2">
+              <span>Strijdom Park · Till 1</span>
+              {realtimeStatus !== 'disabled' && (
+                <span
+                  title={`Neon Realtime: ${realtimeStatus}`}
+                  className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[10px] font-medium ${
+                    realtimeStatus === 'live'
+                      ? 'bg-emerald-500/20 text-emerald-300'
+                      : realtimeStatus === 'connecting' || realtimeStatus === 'stale'
+                        ? 'bg-amber-500/20 text-amber-200'
+                        : 'bg-red-500/20 text-red-200'
+                  }`}
+                >
+                  <span
+                    className={`w-1.5 h-1.5 rounded-full ${
+                      realtimeStatus === 'live'
+                        ? 'bg-emerald-400'
+                        : realtimeStatus === 'connecting' || realtimeStatus === 'stale'
+                          ? 'bg-amber-400'
+                          : 'bg-red-400'
+                    }`}
+                  />
+                  {realtimeStatus === 'live'
+                    ? 'Live'
+                    : realtimeStatus === 'connecting'
+                      ? 'Syncing'
+                      : realtimeStatus === 'stale'
+                        ? 'Stale'
+                        : 'Offline'}
+                </span>
+              )}
+            </div>
           </div>
           <button
             type="button"

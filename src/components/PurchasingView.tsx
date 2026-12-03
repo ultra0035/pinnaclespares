@@ -1,6 +1,17 @@
-import React, { useState, useEffect, useCallback, useMemo } from 'react';
-import { Plus, PackageCheck, X, Trash2, Eye, Ban, Calculator } from 'lucide-react';
-import { apiRequest } from '../lib/api';
+import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
+import {
+  Plus,
+  PackageCheck,
+  X,
+  Trash2,
+  Eye,
+  Ban,
+  Calculator,
+  Upload,
+  FileText,
+  ExternalLink,
+} from 'lucide-react';
+import { apiRequest, apiUpload } from '../lib/api';
 import { formatDate, formatDateTime, formatQty, formatRand, roundMoney, todayISO } from '../lib/format';
 import { useAuth } from '../context/AuthContext';
 import type { StockItem, Supplier } from '../types';
@@ -46,6 +57,8 @@ interface GRVRow {
   supplier_name: string;
   supplier_code: string;
   supplier_invoice_no: string;
+  invoice_file_key?: string | null;
+  invoice_file_url?: string | null;
   notes?: string;
   received_by_name: string;
   received_at: string;
@@ -113,6 +126,8 @@ export function PurchasingView({ prefillItem, onClearPrefill }: PurchasingViewPr
   const [poDetail, setPoDetail] = useState<PODetailResponse | null>(null);
   const [grvDetail, setGrvDetail] = useState<GRVDetailResponse | null>(null);
   const [cancellingPoId, setCancellingPoId] = useState<number | null>(null);
+  const [uploadingInvoice, setUploadingInvoice] = useState(false);
+  const grvInvoiceFileInputRef = useRef<HTMLInputElement>(null);
 
   // Create PO Modal
   const [showPOModal, setShowPOModal] = useState(false);
@@ -127,6 +142,7 @@ export function PurchasingView({ prefillItem, onClearPrefill }: PurchasingViewPr
   const [grvPO, setGrvPO] = useState<PORow | null>(null);
   const [grvSupplierId, setGrvSupplierId] = useState('');
   const [grvInvoiceNo, setGrvInvoiceNo] = useState('');
+  const [grvInvoiceFile, setGrvInvoiceFile] = useState<File | null>(null);
   const [grvNotes, setGrvNotes] = useState('');
   const [grvLines, setGrvLines] = useState<
     Array<{
@@ -299,6 +315,7 @@ export function PurchasingView({ prefillItem, onClearPrefill }: PurchasingViewPr
       setGrvPO(res.purchase_order);
       setGrvSupplierId(String(res.purchase_order.supplier_id));
       setGrvInvoiceNo('');
+      setGrvInvoiceFile(null);
       setGrvNotes('');
       setGrvLines(
         res.lines.map((l) => {
@@ -327,10 +344,45 @@ export function PurchasingView({ prefillItem, onClearPrefill }: PurchasingViewPr
     setGrvPO(null);
     setGrvSupplierId(suppliers[0] ? String(suppliers[0].id) : '');
     setGrvInvoiceNo('');
+    setGrvInvoiceFile(null);
     setGrvNotes('');
     setGrvLines([]);
     setDirectItemId(items[0] ? String(items[0].id) : '');
     setShowGRVModal(true);
+  };
+
+  const handleGrvDetailInvoiceUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file || !grvDetail) return;
+    setUploadingInvoice(true);
+    setError('');
+    try {
+      await apiUpload(`/grvs/${grvDetail.grv.id}/invoice`, file);
+      const fresh = await apiRequest<GRVDetailResponse>(`/grvs/${grvDetail.grv.id}`);
+      setGrvDetail(fresh);
+      await loadAll();
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Could not upload supplier invoice.');
+    } finally {
+      setUploadingInvoice(false);
+    }
+  };
+
+  const handleGrvDetailInvoiceDelete = async () => {
+    if (!grvDetail) return;
+    setUploadingInvoice(true);
+    setError('');
+    try {
+      await apiRequest(`/grvs/${grvDetail.grv.id}/invoice`, { method: 'DELETE' });
+      const fresh = await apiRequest<GRVDetailResponse>(`/grvs/${grvDetail.grv.id}`);
+      setGrvDetail(fresh);
+      await loadAll();
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Could not remove supplier invoice.');
+    } finally {
+      setUploadingInvoice(false);
+    }
   };
 
   const addDirectGRVLine = () => {
@@ -382,13 +434,25 @@ export function PurchasingView({ prefillItem, onClearPrefill }: PurchasingViewPr
             })),
         },
       });
+      let invoiceNote = '';
+      if (grvInvoiceFile) {
+        try {
+          await apiUpload(`/grvs/${res.grv_id}/invoice`, grvInvoiceFile);
+          invoiceNote = ' Supplier invoice uploaded.';
+        } catch (uploadErr: unknown) {
+          invoiceNote = ` (GRV saved, but invoice upload failed: ${
+            uploadErr instanceof Error ? uploadErr.message : 'unknown error'
+          })`;
+        }
+      }
+      setGrvInvoiceFile(null);
       setShowGRVModal(false);
       const poNote =
         grvPO && res.po_status
           ? ` (${grvPO.po_no} is now ${res.po_status})`
           : '';
       setSuccess(
-        `Goods received under ${res.grv_no}${poNote}. Stock on hand and weighted average cost recalculated on ${res.updated_items.length} ${res.updated_items.length === 1 ? 'line' : 'lines'}.`
+        `Goods received under ${res.grv_no}${poNote}. Stock on hand and weighted average cost recalculated on ${res.updated_items.length} ${res.updated_items.length === 1 ? 'line' : 'lines'}.${invoiceNote}`
       );
       setLastGrvSteps(res);
       await loadAll();
@@ -917,6 +981,67 @@ export function PurchasingView({ prefillItem, onClearPrefill }: PurchasingViewPr
               </button>
             </div>
 
+            {/* Supplier Invoice Attachment (Neon Object Storage private bucket, presigned on read) */}
+            <div className="p-3.5 rounded-lg border border-[#DDE3DC] bg-[#F4F6F3]/70 flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5 text-xs">
+                <FileText className="w-4 h-4 text-[#0F766E] shrink-0" />
+                <div>
+                  <div className="font-semibold text-gray-800">Supplier invoice attachment</div>
+                  <div className="text-gray-500">
+                    {grvDetail.grv.invoice_file_key
+                      ? 'Stored privately in Neon Object Storage (presigned link)'
+                      : 'No PDF or photo attached yet (max 4 MB)'}
+                  </div>
+                </div>
+              </div>
+              <div className="flex items-center gap-2">
+                <input
+                  ref={grvInvoiceFileInputRef}
+                  type="file"
+                  accept="application/pdf,image/jpeg,image/png,image/webp"
+                  onChange={handleGrvDetailInvoiceUpload}
+                  className="hidden"
+                />
+                {grvDetail.grv.invoice_file_url && (
+                  <a
+                    href={grvDetail.grv.invoice_file_url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="min-h-[36px] px-3 py-1.5 rounded-lg bg-[#0F766E] hover:bg-[#0D615B] text-white text-xs font-medium inline-flex items-center gap-1.5"
+                  >
+                    <ExternalLink className="w-3.5 h-3.5" />
+                    <span>View / Download</span>
+                  </a>
+                )}
+                <button
+                  type="button"
+                  disabled={uploadingInvoice}
+                  onClick={() => grvInvoiceFileInputRef.current?.click()}
+                  className="min-h-[36px] px-3 py-1.5 rounded-lg border border-gray-300 bg-white hover:bg-gray-50 text-xs font-medium text-gray-800 inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                >
+                  <Upload className="w-3.5 h-3.5 text-[#0F766E]" />
+                  <span>
+                    {uploadingInvoice
+                      ? 'Uploading...'
+                      : grvDetail.grv.invoice_file_key
+                        ? 'Replace'
+                        : 'Upload invoice'}
+                  </span>
+                </button>
+                {grvDetail.grv.invoice_file_key && (
+                  <button
+                    type="button"
+                    disabled={uploadingInvoice}
+                    onClick={handleGrvDetailInvoiceDelete}
+                    className="min-h-[36px] px-2.5 py-1.5 rounded-lg border border-red-200 bg-white hover:bg-red-50 text-xs font-medium text-red-700 inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    <span>Remove</span>
+                  </button>
+                )}
+              </div>
+            </div>
+
             <div className="border border-gray-200 rounded-lg overflow-x-auto">
               <table className="w-full text-xs">
                 <thead>
@@ -1219,6 +1344,37 @@ export function PurchasingView({ prefillItem, onClearPrefill }: PurchasingViewPr
                     onChange={(e) => setGrvNotes(e.target.value)}
                     className="w-full h-11 px-3 rounded-lg border border-gray-300 text-sm"
                   />
+                </div>
+              </div>
+
+              <div className="p-3 rounded-lg border border-dashed border-[#DDE3DC] bg-[#F4F6F3]/60 flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-xs text-gray-700">
+                  <Upload className="w-4 h-4 text-[#0F766E] shrink-0" />
+                  <span>
+                    {grvInvoiceFile
+                      ? `Attached invoice: ${grvInvoiceFile.name} (${(grvInvoiceFile.size / 1024).toFixed(0)} KB)`
+                      : 'Optional: Attach supplier invoice scan (PDF, JPG, PNG, WebP · max 4 MB)'}
+                  </span>
+                </div>
+                <div className="flex items-center gap-2">
+                  <label className="px-3 py-1.5 rounded-lg border border-gray-300 bg-white hover:bg-gray-50 text-xs font-medium text-gray-800 cursor-pointer">
+                    {grvInvoiceFile ? 'Change file' : 'Choose file'}
+                    <input
+                      type="file"
+                      accept="application/pdf,image/jpeg,image/png,image/webp"
+                      onChange={(e) => setGrvInvoiceFile(e.target.files?.[0] || null)}
+                      className="hidden"
+                    />
+                  </label>
+                  {grvInvoiceFile && (
+                    <button
+                      type="button"
+                      onClick={() => setGrvInvoiceFile(null)}
+                      className="text-xs text-red-600 hover:underline cursor-pointer"
+                    >
+                      Clear
+                    </button>
+                  )}
                 </div>
               </div>
 

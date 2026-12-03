@@ -35,6 +35,8 @@ export interface StockItem {
   reorder_level: number;
   obsolete: boolean;
   bulk_tiers_enabled: boolean;
+  photo_key?: string | null;
+  photo_url?: string | null;
   on_hand: number;
   created_at: string;
   price_tiers: PriceTier[];

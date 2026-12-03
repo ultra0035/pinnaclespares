@@ -1,5 +1,4 @@
-import type Database from 'better-sqlite3';
-import { roundMoney, toCents } from './db.ts';
+import { queryOne, roundMoney, toCents, toIsoStringOrNull, type QueryExecutor } from './db.ts';
 import { isManagerOrOwner, verifySecret } from './auth.ts';
 import type { AuthUser, UserRole } from './auth.ts';
 
@@ -122,32 +121,34 @@ export function calculateWeightedAvgCost(
   return roundMoney((currentOnHand * oldAvgCost + receivedQty * unitCost) / (currentOnHand + receivedQty));
 }
 
-export function getItemOnHand(db: Database.Database, itemId: number): number {
-  const row = db
-    .prepare('SELECT COALESCE(SUM(qty), 0) AS on_hand FROM stock_movements WHERE item_id = ?')
-    .get(itemId) as { on_hand: number };
-  return roundMoney(row.on_hand);
+export async function getItemOnHand(db: QueryExecutor, itemId: number): Promise<number> {
+  const row = await queryOne<{ on_hand: number }>(
+    'SELECT COALESCE(SUM(qty), 0) AS on_hand FROM stock_movements WHERE item_id = $1',
+    [itemId],
+    db
+  );
+  return roundMoney(Number(row?.on_hand ?? 0));
 }
 
-export function getCustomerBalance(db: Database.Database, customerId: number): number {
-  const row = db
-    .prepare('SELECT COALESCE(SUM(amount), 0) AS balance FROM account_ledger WHERE customer_id = ?')
-    .get(customerId) as { balance: number };
-  return roundMoney(row.balance);
+export async function getCustomerBalance(db: QueryExecutor, customerId: number): Promise<number> {
+  const row = await queryOne<{ balance: number }>(
+    'SELECT COALESCE(SUM(amount), 0) AS balance FROM account_ledger WHERE customer_id = $1',
+    [customerId],
+    db
+  );
+  return roundMoney(Number(row?.balance ?? 0));
 }
 
-export function verifyManagerPin(
-  db: Database.Database,
+export async function verifyManagerPin(
+  db: QueryExecutor,
   pin: string
-): { id: number; name: string; role: UserRole } | null {
+): Promise<{ id: number; name: string; role: UserRole } | null> {
   const trimmed = String(pin || '').trim();
   if (!trimmed) return null;
-  const managers = db
-    .prepare(
-      "SELECT id, name, role, pin_hash FROM users WHERE active = 1 AND role IN ('manager', 'owner') AND pin_hash IS NOT NULL"
-    )
-    .all() as Array<{ id: number; name: string; role: UserRole; pin_hash: string }>;
-  for (const m of managers) {
+  const res = await db.query<{ id: number; name: string; role: UserRole; pin_hash: string }>(
+    "SELECT id, name, role, pin_hash FROM users WHERE active = TRUE AND role IN ('manager', 'owner') AND pin_hash IS NOT NULL"
+  );
+  for (const m of res.rows) {
     if (verifySecret(trimmed, m.pin_hash)) {
       return { id: m.id, name: m.name, role: m.role };
     }
@@ -169,8 +170,8 @@ function parseNonNegativeMoney(raw: unknown, fieldLabel: string): number {
  * manual discount PIN enforcement (including tamper check on already-approved quotes),
  * and oversell warnings (non-blocking).
  */
-export function evaluateSaleLinesAndDiscounts(
-  db: Database.Database,
+export async function evaluateSaleLinesAndDiscounts(
+  db: QueryExecutor,
   params: {
     customerId: number;
     lines: IncomingSaleLine[];
@@ -185,17 +186,15 @@ export function evaluateSaleLinesAndDiscounts(
     };
   }
 ) {
-  const customer = db.prepare('SELECT * FROM customers WHERE id = ?').get(params.customerId) as
-    | {
-        id: number;
-        account_no: string;
-        name: string;
-        discount_pct: number;
-        account_enabled: number;
-        credit_limit: number | null;
-        active: number;
-      }
-    | undefined;
+  const customer = await queryOne<{
+    id: number;
+    account_no: string;
+    name: string;
+    discount_pct: number;
+    account_enabled: boolean;
+    credit_limit: number | null;
+    active: boolean;
+  }>('SELECT * FROM customers WHERE id = $1', [params.customerId], db);
 
   if (!customer) {
     throw new RuleError(400, 'Please select a valid customer.');
@@ -211,37 +210,37 @@ export function evaluateSaleLinesAndDiscounts(
   let totalManualLineDiscount = 0;
 
   const computedLines: ComputedSaleLine[] = [];
-  const getTiers = db.prepare(
-    'SELECT min_qty, unit_price FROM item_price_tiers WHERE item_id = ? ORDER BY min_qty DESC'
-  );
 
   for (const rawLine of params.lines) {
     const qty = Number(rawLine?.qty);
     if (!Number.isFinite(qty) || qty <= 0) {
       throw new RuleError(400, 'Every line quantity must be greater than zero.');
     }
-    const item = db.prepare('SELECT * FROM items WHERE id = ?').get(Number(rawLine?.item_id)) as
-      | {
-          id: number;
-          plu: string;
-          description: string;
-          sell_price: number;
-          promo_price: number | null;
-          avg_cost: number | null;
-          obsolete: number;
-          bulk_tiers_enabled: number;
-        }
-      | undefined;
+    const item = await queryOne<{
+      id: number;
+      plu: string;
+      description: string;
+      sell_price: number;
+      promo_price: number | null;
+      avg_cost: number | null;
+      obsolete: boolean;
+      bulk_tiers_enabled: boolean;
+    }>('SELECT * FROM items WHERE id = $1', [Number(rawLine?.item_id)], db);
 
     if (!item) {
       throw new RuleError(400, 'One or more selected items could not be found.');
     }
-    if (item.obsolete === 1) {
+    if (Boolean(item.obsolete)) {
       throw new RuleError(400, `Item "${item.plu} — ${item.description}" is obsolete and cannot be sold.`);
     }
 
     const tiers = item.bulk_tiers_enabled
-      ? (getTiers.all(item.id) as Array<{ min_qty: number; unit_price: number }>)
+      ? (
+          await db.query<{ min_qty: number; unit_price: number }>(
+            'SELECT min_qty, unit_price FROM item_price_tiers WHERE item_id = $1 ORDER BY min_qty DESC',
+            [item.id]
+          )
+        ).rows
       : [];
     const baseUnitPrice = computeUnitPrice(item, qty, tiers);
 
@@ -255,7 +254,7 @@ export function evaluateSaleLinesAndDiscounts(
     totalManualLineDiscount = roundMoney(totalManualLineDiscount + lineDisc);
 
     const lineTotal = roundMoney(Math.max(0, grossLineAfterCust - lineDisc));
-    const onHand = getItemOnHand(db, item.id);
+    const onHand = await getItemOnHand(db, item.id);
 
     computedLines.push({
       item_id: item.id,
@@ -305,7 +304,7 @@ export function evaluateSaleLinesAndDiscounts(
 
   if (toCents(totalManualDiscount) > 0) {
     if (params.managerPin && params.managerPin.trim().length > 0) {
-      const approver = verifyManagerPin(db, params.managerPin);
+      const approver = await verifyManagerPin(db, params.managerPin);
       if (!approver) {
         throw new RuleError(403, 'Invalid manager PIN. Manual discount was not approved.');
       }
@@ -315,9 +314,12 @@ export function evaluateSaleLinesAndDiscounts(
     } else if (params.existingSale && params.existingSale.discount_approved_by) {
       // Cashier may only carry forward a previously approved manual discount if customer,
       // sale_discount, and every (item_id, qty, line_discount) line match the approved quote verbatim.
-      const prevLines = db
-        .prepare('SELECT item_id, qty, line_discount FROM sale_lines WHERE sale_id = ? ORDER BY id ASC')
-        .all(params.existingSale.id) as Array<{ item_id: number; qty: number; line_discount: number }>;
+      const prevLines = (
+        await db.query<{ item_id: number; qty: number; line_discount: number }>(
+          'SELECT item_id, qty, line_discount FROM sale_lines WHERE sale_id = $1 ORDER BY id ASC',
+          [params.existingSale.id]
+        )
+      ).rows;
 
       const sameCustomer = params.existingSale.customer_id === customer.id;
       const sameSaleDiscount = toCents(saleDiscount) === toCents(Number(params.existingSale.sale_discount || 0));
@@ -365,13 +367,13 @@ export function evaluateSaleLinesAndDiscounts(
  * - Allowed methods: cash | card | eft | account.
  * - Reject negative or non-finite payment amounts.
  * - Sum of payments must match sale total to the exact cent.
- * - Account method allowed ONLY when customer.account_enabled === 1.
+ * - Account method allowed ONLY when customer.account_enabled is true.
  * - Returns non-blocking credit limit warning when projected balance > credit_limit.
  */
 export function validateAndNormalizePayments(
   rawPayments: unknown,
   saleTotal: number,
-  customer: { id: number; name: string; account_enabled: number; credit_limit: number | null },
+  customer: { id: number; name: string; account_enabled: boolean | number; credit_limit: number | null },
   currentCustomerBalance: number
 ): {
   cleanPayments: Array<{ method: string; amount: number; reference: string }>;
@@ -455,9 +457,9 @@ export function validateCustomerWrite(params: {
   existing?: {
     customer_type: string;
     discount_pct: number;
-    account_enabled: number;
+    account_enabled: boolean | number;
     credit_limit: number | null;
-    active: number;
+    active: boolean | number;
   };
 }) {
   const { role, body, existing } = params;
@@ -488,12 +490,10 @@ export function validateCustomerWrite(params: {
   // Parse requested account_enabled
   const accountEnabled =
     body.account_enabled !== undefined
-      ? body.account_enabled
-        ? 1
-        : 0
+      ? Boolean(body.account_enabled)
       : existing
-        ? existing.account_enabled
-        : 0;
+        ? Boolean(existing.account_enabled)
+        : false;
 
   // Parse requested credit_limit
   let creditLimit: number | null = existing ? existing.credit_limit : null;
@@ -511,13 +511,13 @@ export function validateCustomerWrite(params: {
 
   // Parse requested active flag
   const active =
-    body.active !== undefined ? (body.active ? 1 : 0) : existing ? existing.active : 1;
+    body.active !== undefined ? Boolean(body.active) : existing ? Boolean(existing.active) : true;
 
   if (!isMgr) {
     const prevDiscount = existing ? existing.discount_pct : 0;
-    const prevAcct = existing ? existing.account_enabled : 0;
+    const prevAcct = existing ? Boolean(existing.account_enabled) : false;
     const prevLimit = existing ? existing.credit_limit : null;
-    const prevActive = existing ? existing.active : 1;
+    const prevActive = existing ? Boolean(existing.active) : true;
     const prevType = existing ? existing.customer_type : 'walk_in';
 
     if (toCents(discountPct) !== toCents(prevDiscount)) {
@@ -549,22 +549,25 @@ export function validateCustomerWrite(params: {
 /**
  * Section 3 — Customer account payment validation.
  */
-export function validateAccountPayment(
-  db: Database.Database,
+export async function validateAccountPayment(
+  db: QueryExecutor,
   params: { customerId: number; amount: unknown; method: unknown }
 ) {
-  const customer = db
-    .prepare('SELECT id, name, account_enabled FROM customers WHERE id = ?')
-    .get(params.customerId) as { id: number; name: string; account_enabled: number } | undefined;
+  const customer = await queryOne<{ id: number; name: string; account_enabled: boolean }>(
+    'SELECT id, name, account_enabled FROM customers WHERE id = $1',
+    [params.customerId],
+    db
+  );
   if (!customer) {
     throw new RuleError(404, 'Customer not found.');
   }
 
-  const ledgerCount = (
-    db.prepare('SELECT COUNT(*) AS c FROM account_ledger WHERE customer_id = ?').get(params.customerId) as {
-      c: number;
-    }
-  ).c;
+  const ledgerRow = await queryOne<{ c: number }>(
+    'SELECT COUNT(*) AS c FROM account_ledger WHERE customer_id = $1',
+    [params.customerId],
+    db
+  );
+  const ledgerCount = Number(ledgerRow?.c ?? 0);
   if (!customer.account_enabled && ledgerCount === 0) {
     throw new RuleError(400, `Customer "${customer.name}" does not have an active credit account or balance.`);
   }
@@ -669,11 +672,11 @@ export function validateItemPricingAndTiers(params: {
 /**
  * Section 3 — Bulk stock take validation (rejects invalid/negative counts or unknown items).
  */
-export function validateStockTakeEntries(
-  db: Database.Database,
+export async function validateStockTakeEntries(
+  db: QueryExecutor,
   entries: unknown,
   note: string
-): Array<{ item_id: number; avg_cost: number | null; counted_qty: number }> {
+): Promise<Array<{ item_id: number; avg_cost: number | null; counted_qty: number }>> {
   if (!Array.isArray(entries) || entries.length === 0) {
     throw new RuleError(400, 'Enter at least one stock count.');
   }
@@ -692,9 +695,11 @@ export function validateStockTakeEntries(
     if (!Number.isFinite(counted) || counted < 0) {
       throw new RuleError(400, 'Every stock take counted quantity must be zero or positive.');
     }
-    const item = db.prepare('SELECT id, avg_cost FROM items WHERE id = ?').get(itemId) as
-      | { id: number; avg_cost: number | null }
-      | undefined;
+    const item = await queryOne<{ id: number; avg_cost: number | null }>(
+      'SELECT id, avg_cost FROM items WHERE id = $1',
+      [itemId],
+      db
+    );
     if (!item) {
       throw new RuleError(400, `Stock item #${itemId} could not be found.`);
     }
@@ -706,16 +711,18 @@ export function validateStockTakeEntries(
 /**
  * Section 3 — Purchase Order integrity validation.
  */
-export function validatePurchaseOrderWrite(
-  db: Database.Database,
+export async function validatePurchaseOrderWrite(
+  db: QueryExecutor,
   params: { supplierId: number; lines: unknown }
 ) {
   if (!params.supplierId || !Number.isFinite(params.supplierId)) {
     throw new RuleError(400, 'Please select a supplier.');
   }
-  const supplier = db.prepare('SELECT id, name, active FROM suppliers WHERE id = ?').get(params.supplierId) as
-    | { id: number; name: string; active: number }
-    | undefined;
+  const supplier = await queryOne<{ id: number; name: string; active: boolean }>(
+    'SELECT id, name, active FROM suppliers WHERE id = $1',
+    [params.supplierId],
+    db
+  );
   if (!supplier) {
     throw new RuleError(404, 'Supplier not found.');
   }
@@ -738,13 +745,15 @@ export function validatePurchaseOrderWrite(
     if (!itemId || !Number.isFinite(qty) || qty <= 0 || !Number.isFinite(unitCost) || unitCost < 0) {
       throw new RuleError(400, 'Each PO line requires a valid item, positive quantity, and non-negative unit cost.');
     }
-    const item = db.prepare('SELECT id, plu, obsolete FROM items WHERE id = ?').get(itemId) as
-      | { id: number; plu: string; obsolete: number }
-      | undefined;
+    const item = await queryOne<{ id: number; plu: string; obsolete: boolean }>(
+      'SELECT id, plu, obsolete FROM items WHERE id = $1',
+      [itemId],
+      db
+    );
     if (!item) {
       throw new RuleError(400, `Item #${itemId} could not be found.`);
     }
-    if (item.obsolete === 1) {
+    if (Boolean(item.obsolete)) {
       throw new RuleError(400, `Obsolete item "${item.plu}" cannot be added to a purchase order.`);
     }
     cleanLines.push({
@@ -761,26 +770,28 @@ export function validatePurchaseOrderWrite(
 /**
  * Section 3 — GRV receipt integrity validation (supplier, PO status & ownership, PO line match, costs).
  */
-export function validateGrvReceipt(
-  db: Database.Database,
+export async function validateGrvReceipt(
+  db: QueryExecutor,
   params: { supplierId: number; purchaseOrderId: number | null; rawLines: unknown }
 ) {
   if (!params.supplierId || !Number.isFinite(params.supplierId)) {
     throw new RuleError(400, 'Supplier is required.');
   }
-  const supplier = db.prepare('SELECT id, name FROM suppliers WHERE id = ?').get(params.supplierId) as
-    | { id: number; name: string }
-    | undefined;
+  const supplier = await queryOne<{ id: number; name: string }>(
+    'SELECT id, name FROM suppliers WHERE id = $1',
+    [params.supplierId],
+    db
+  );
   if (!supplier) {
     throw new RuleError(404, 'Supplier not found.');
   }
 
   if (params.purchaseOrderId !== null) {
-    const po = db
-      .prepare('SELECT id, po_no, supplier_id, status FROM purchase_orders WHERE id = ?')
-      .get(params.purchaseOrderId) as
-      | { id: number; po_no: string; supplier_id: number; status: string }
-      | undefined;
+    const po = await queryOne<{ id: number; po_no: string; supplier_id: number; status: string }>(
+      'SELECT id, po_no, supplier_id, status FROM purchase_orders WHERE id = $1',
+      [params.purchaseOrderId],
+      db
+    );
     if (!po) {
       throw new RuleError(404, 'Linked purchase order not found.');
     }
@@ -826,9 +837,11 @@ export function validateGrvReceipt(
     const unitCost = roundMoney(unitCostRaw);
 
     const itemId = Number(l.item_id);
-    const item = db.prepare('SELECT id, avg_cost FROM items WHERE id = ?').get(itemId) as
-      | { id: number; avg_cost: number | null }
-      | undefined;
+    const item = await queryOne<{ id: number; avg_cost: number | null }>(
+      'SELECT id, avg_cost FROM items WHERE id = $1',
+      [itemId],
+      db
+    );
     if (!item) {
       throw new RuleError(400, 'Item not found for GRV line.');
     }
@@ -838,9 +851,11 @@ export function validateGrvReceipt(
       if (params.purchaseOrderId === null) {
         throw new RuleError(400, 'A PO line cannot be linked without a purchase_order_id.');
       }
-      const poLine = db
-        .prepare('SELECT id, po_id, item_id FROM po_lines WHERE id = ?')
-        .get(poLineId) as { id: number; po_id: number; item_id: number } | undefined;
+      const poLine = await queryOne<{ id: number; po_id: number; item_id: number }>(
+        'SELECT id, po_id, item_id FROM po_lines WHERE id = $1',
+        [poLineId],
+        db
+      );
       if (!poLine || poLine.po_id !== params.purchaseOrderId) {
         throw new RuleError(400, 'Referenced PO line does not belong to the specified purchase order.');
       }
@@ -848,14 +863,14 @@ export function validateGrvReceipt(
         throw new RuleError(400, 'GRV line item does not match the linked PO line item.');
       }
     } else if (params.purchaseOrderId !== null) {
-      const matchedLine = db
-        .prepare(
-          `SELECT id FROM po_lines
-           WHERE po_id = ? AND item_id = ?
-           ORDER BY CASE WHEN received_qty < qty THEN 0 ELSE 1 END, id ASC
-           LIMIT 1`
-        )
-        .get(params.purchaseOrderId, itemId) as { id: number } | undefined;
+      const matchedLine = await queryOne<{ id: number }>(
+        `SELECT id FROM po_lines
+         WHERE po_id = $1 AND item_id = $2
+         ORDER BY CASE WHEN received_qty < qty THEN 0 ELSE 1 END, id ASC
+         LIMIT 1`,
+        [params.purchaseOrderId, itemId],
+        db
+      );
       if (matchedLine) {
         poLineId = matchedLine.id;
       }
@@ -982,45 +997,44 @@ export function explainWeightedAvgCostStep(params: {
  * Owner-only audit trace: replays an item's chronological stock movements and shows
  * the exact weighted average cost calculation at every step.
  */
-export function traceItemAvgCostHistory(db: Database.Database, itemId: number) {
-  const item = db
-    .prepare(
-      `SELECT id, plu, description, sell_price, avg_cost, last_cost, reorder_level, obsolete
-       FROM items WHERE id = ?`
-    )
-    .get(itemId) as
-    | {
-        id: number;
-        plu: string;
-        description: string;
-        sell_price: number;
-        avg_cost: number | null;
-        last_cost: number | null;
-        reorder_level: number;
-        obsolete: number;
-      }
-    | undefined;
+export async function traceItemAvgCostHistory(db: QueryExecutor, itemId: number) {
+  const item = await queryOne<{
+    id: number;
+    plu: string;
+    description: string;
+    sell_price: number;
+    avg_cost: number | null;
+    last_cost: number | null;
+    reorder_level: number;
+    obsolete: boolean;
+  }>(
+    `SELECT id, plu, description, sell_price, avg_cost, last_cost, reorder_level, obsolete
+     FROM items WHERE id = $1`,
+    [itemId],
+    db
+  );
 
   if (!item) {
     throw new RuleError(404, 'Item not found.');
   }
 
-  const movements = db
-    .prepare(
+  const movements = (
+    await db.query<{
+      id: number;
+      type: string;
+      qty: number;
+      unit_cost: number | null;
+      reference: string;
+      note: string;
+      created_at: Date | string;
+    }>(
       `SELECT id, type, qty, unit_cost, reference, note, created_at
        FROM stock_movements
-       WHERE item_id = ?
-       ORDER BY created_at ASC, id ASC`
+       WHERE item_id = $1
+       ORDER BY created_at ASC, id ASC`,
+      [itemId]
     )
-    .all(itemId) as Array<{
-    id: number;
-    type: string;
-    qty: number;
-    unit_cost: number | null;
-    reference: string;
-    note: string;
-    created_at: string;
-  }>;
+  ).rows;
 
   let runningOnHand = 0;
   let runningAvgCost: number | null = null;
@@ -1030,12 +1044,13 @@ export function traceItemAvgCostHistory(db: Database.Database, itemId: number) {
     const stepNo = idx + 1;
     const qty = roundMoney(Number(m.qty));
     const unitCost = m.unit_cost === null || m.unit_cost === undefined ? null : roundMoney(Number(m.unit_cost));
+    const createdAtIso = toIsoStringOrNull(m.created_at);
 
     if (m.type === 'purchase' && qty > 0 && unitCost !== null) {
       const step = explainWeightedAvgCostStep({
         stepNo,
         movementId: m.id,
-        createdAt: m.created_at,
+        createdAt: createdAtIso,
         type: m.type,
         reference: m.reference,
         note: m.note,
@@ -1062,7 +1077,7 @@ export function traceItemAvgCostHistory(db: Database.Database, itemId: number) {
       steps.push({
         step_no: stepNo,
         movement_id: m.id,
-        created_at: m.created_at,
+        created_at: createdAtIso,
         type: m.type,
         reference: m.reference,
         note: m.note,
@@ -1088,7 +1103,7 @@ export function traceItemAvgCostHistory(db: Database.Database, itemId: number) {
     steps.push({
       step_no: stepNo,
       movement_id: m.id,
-      created_at: m.created_at,
+      created_at: createdAtIso,
       type: m.type,
       reference: m.reference,
       note: m.note,
@@ -1139,8 +1154,8 @@ export function traceItemAvgCostHistory(db: Database.Database, itemId: number) {
  * Owner-only dry-run simulator: runs hypothetical GRV / stock steps through the exact
  * backend weighted average cost engine without mutating the database.
  */
-export function simulateItemAvgCost(
-  db: Database.Database,
+export async function simulateItemAvgCost(
+  db: QueryExecutor,
   itemId: number,
   body: {
     start_on_hand?: unknown;
@@ -1148,17 +1163,20 @@ export function simulateItemAvgCost(
     steps?: unknown;
   }
 ) {
-  const item = db
-    .prepare('SELECT id, plu, description, sell_price, avg_cost, last_cost FROM items WHERE id = ?')
-    .get(itemId) as
-    | { id: number; plu: string; description: string; sell_price: number; avg_cost: number | null; last_cost: number | null }
-    | undefined;
+  const item = await queryOne<{
+    id: number;
+    plu: string;
+    description: string;
+    sell_price: number;
+    avg_cost: number | null;
+    last_cost: number | null;
+  }>('SELECT id, plu, description, sell_price, avg_cost, last_cost FROM items WHERE id = $1', [itemId], db);
 
   if (!item) {
     throw new RuleError(404, 'Item not found.');
   }
 
-  const liveOnHand = getItemOnHand(db, item.id);
+  const liveOnHand = await getItemOnHand(db, item.id);
   let runningOnHand = liveOnHand;
   if (body.start_on_hand !== undefined && body.start_on_hand !== null && body.start_on_hand !== '') {
     const n = Number(body.start_on_hand);

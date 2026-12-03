@@ -3,15 +3,13 @@ import express from 'express';
 import path from 'node:path';
 import fs from 'node:fs';
 import { createServer as createViteServer } from 'vite';
-import { initializeDatabase } from './server/db.ts';
+import { closePool } from './server/db.ts';
 import { createApiRouter } from './server/api.ts';
 
 const PORT = Number(process.env.PORT || 3000);
 const isProduction = process.env.NODE_ENV === 'production';
 
 async function startServer() {
-  initializeDatabase();
-
   const app = express();
   app.use(express.json({ limit: '2mb' }));
 
@@ -37,9 +35,17 @@ async function startServer() {
     }
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  const server = app.listen(PORT, '0.0.0.0', () => {
     console.log(`Pinnacle Spares POS listening on http://0.0.0.0:${PORT}`);
   });
+
+  const shutdown = async () => {
+    server.close();
+    await closePool();
+    process.exit(0);
+  };
+  process.on('SIGINT', shutdown);
+  process.on('SIGTERM', shutdown);
 }
 
 startServer().catch((err) => {

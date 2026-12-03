@@ -7,7 +7,7 @@ export interface AuthUser {
   name: string;
   email: string;
   role: UserRole;
-  active: number;
+  active: boolean | number;
   has_pin: boolean;
 }
 

@@ -3,6 +3,7 @@ import { Plus, Calculator, ArrowUpRight, AlertTriangle } from 'lucide-react';
 import { apiRequest } from '../lib/api';
 import { formatDateTime, formatQty, formatRand } from '../lib/format';
 import { useAuth } from '../context/AuthContext';
+import { useRealtimeSignal } from '../hooks/useNeonRealtime';
 import type { NavSection } from '../types';
 
 interface DashboardData {
@@ -44,8 +45,8 @@ export function DashboardView({
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
 
-  const load = useCallback(async () => {
-    setLoading(true);
+  const load = useCallback(async (silent = false) => {
+    if (!silent) setLoading(true);
     setError('');
     try {
       const res = await apiRequest<DashboardData>('/dashboard');
@@ -53,13 +54,20 @@ export function DashboardView({
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Failed to load dashboard.');
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
   }, []);
 
   useEffect(() => {
     load();
   }, [load]);
+
+  const handleRealtimeRefresh = useCallback(() => {
+    load(true);
+  }, [load]);
+
+  useRealtimeSignal('sales_live', { onUpdate: handleRealtimeRefresh });
+  useRealtimeSignal('dashboard_live', { onUpdate: handleRealtimeRefresh });
 
   if (loading && !data) {
     return (

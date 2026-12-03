@@ -1,9 +1,6 @@
 import 'dotenv/config';
 import express from 'express';
-import { initializeDatabase } from '../server/db.ts';
 import { createApiRouter } from '../server/api.ts';
-
-initializeDatabase();
 
 const app = express();
 app.use(express.json({ limit: '2mb' }));

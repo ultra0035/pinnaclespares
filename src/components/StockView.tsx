@@ -1,8 +1,20 @@
-import React, { useState, useEffect, useCallback } from 'react';
-import { Search, Plus, ClipboardCheck, SlidersHorizontal, Tag, Edit3, ShoppingBag, X } from 'lucide-react';
-import { apiRequest } from '../lib/api';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
+import {
+  Search,
+  Plus,
+  ClipboardCheck,
+  SlidersHorizontal,
+  Tag,
+  Edit3,
+  ShoppingBag,
+  X,
+  Camera,
+  Trash2,
+} from 'lucide-react';
+import { apiRequest, apiUpload } from '../lib/api';
 import { formatDateTime, formatQty, formatRand } from '../lib/format';
 import { useAuth } from '../context/AuthContext';
+import { useRealtimeSignal } from '../hooks/useNeonRealtime';
 import type { PriceHistoryEntry, PriceTier, StockItem, StockMovement, Supplier } from '../types';
 
 interface StockViewProps {
@@ -29,6 +41,8 @@ export function StockView({ initialItemId, onClearInitialItem, onCreatePOForItem
     price_history?: PriceHistoryEntry[];
   } | null>(null);
   const [detailTab, setDetailTab] = useState<'movements' | 'prices'>('movements');
+  const [uploadingPhoto, setUploadingPhoto] = useState(false);
+  const photoInputRef = useRef<HTMLInputElement>(null);
 
   // Modals (Manager/Owner only)
   const [showAdjustModal, setShowAdjustModal] = useState(false);
@@ -67,8 +81,8 @@ export function StockView({ initialItemId, onClearInitialItem, onCreatePOForItem
   const [stockTakeNote, setStockTakeNote] = useState('');
   const [saving, setSaving] = useState(false);
 
-  const loadItems = useCallback(async () => {
-    setLoading(true);
+  const loadItems = useCallback(async (silent = false) => {
+    if (!silent) setLoading(true);
     setError('');
     try {
       const params = new URLSearchParams();
@@ -79,7 +93,7 @@ export function StockView({ initialItemId, onClearInitialItem, onCreatePOForItem
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Failed to load stock.');
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
   }, [q, filter]);
 
@@ -104,7 +118,7 @@ export function StockView({ initialItemId, onClearInitialItem, onCreatePOForItem
   }, [isManagerOrOwner]);
 
   useEffect(() => {
-    const t = setTimeout(loadItems, 120);
+    const t = setTimeout(() => loadItems(false), 120);
     return () => clearTimeout(t);
   }, [loadItems]);
 
@@ -121,6 +135,48 @@ export function StockView({ initialItemId, onClearInitialItem, onCreatePOForItem
       loadDetail(selectedId);
     }
   }, [selectedId, loadDetail]);
+
+  const handleRealtimeStockUpdate = useCallback(() => {
+    loadItems(true);
+    if (selectedId) {
+      loadDetail(selectedId);
+    }
+  }, [loadItems, loadDetail, selectedId]);
+
+  useRealtimeSignal('stock_live', { onUpdate: handleRealtimeStockUpdate });
+
+  const handlePhotoUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file || !detail) return;
+    setUploadingPhoto(true);
+    setError('');
+    try {
+      await apiUpload<{ ok: boolean; photo_key: string; photo_url: string | null }>(
+        `/items/${detail.item.id}/photo`,
+        file
+      );
+      await Promise.all([loadItems(true), loadDetail(detail.item.id)]);
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Could not upload part photo.');
+    } finally {
+      setUploadingPhoto(false);
+    }
+  };
+
+  const handlePhotoDelete = async () => {
+    if (!detail) return;
+    setUploadingPhoto(true);
+    setError('');
+    try {
+      await apiRequest(`/items/${detail.item.id}/photo`, { method: 'DELETE' });
+      await Promise.all([loadItems(true), loadDetail(detail.item.id)]);
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Could not remove part photo.');
+    } finally {
+      setUploadingPhoto(false);
+    }
+  };
 
   const openCreateItem = () => {
     setEditingItem(null);
@@ -478,9 +534,20 @@ export function StockView({ initialItemId, onClearInitialItem, onCreatePOForItem
                             {item.obsolete && <div className="text-[11px] text-red-600 font-sans">Obsolete</div>}
                           </td>
                           <td className="py-3 px-4">
-                            <div className="text-gray-900 leading-snug">{item.description}</div>
-                            <div className="text-xs text-gray-400">
-                              {[item.group_name, item.barcode].filter(Boolean).join(' · ')}
+                            <div className="flex items-center gap-2.5">
+                              {item.photo_url && (
+                                <img
+                                  src={item.photo_url}
+                                  alt={item.description}
+                                  className="w-9 h-9 rounded-md object-cover border border-gray-200 shrink-0 bg-gray-50"
+                                />
+                              )}
+                              <div>
+                                <div className="text-gray-900 leading-snug">{item.description}</div>
+                                <div className="text-xs text-gray-400">
+                                  {[item.group_name, item.barcode].filter(Boolean).join(' · ')}
+                                </div>
+                              </div>
                             </div>
                           </td>
                           <td
@@ -519,17 +586,76 @@ export function StockView({ initialItemId, onClearInitialItem, onCreatePOForItem
           {detail && (
             <div className="xl:col-span-6 bg-white rounded-xl border border-[#DDE3DC] overflow-hidden">
               <div className="p-5 border-b border-[#DDE3DC] flex items-start justify-between gap-3">
-                <div>
-                  <div className="text-xs font-mono text-gray-500">
-                    PLU {detail.item.plu}
-                    {detail.item.sku ? ` · SKU ${detail.item.sku}` : ''}
-                    {detail.item.barcode ? ` · Barcode ${detail.item.barcode}` : ''}
+                <div className="flex items-start gap-3.5 min-w-0">
+                  <div className="shrink-0">
+                    {detail.item.photo_url ? (
+                      <a
+                        href={detail.item.photo_url}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        title="Open full-size part photo"
+                      >
+                        <img
+                          src={detail.item.photo_url}
+                          alt={detail.item.description}
+                          className="w-16 h-16 rounded-lg object-cover border border-[#DDE3DC] bg-gray-50"
+                        />
+                      </a>
+                    ) : (
+                      <div className="w-16 h-16 rounded-lg border border-dashed border-gray-300 bg-[#F4F6F3] flex items-center justify-center text-gray-400">
+                        <Camera className="w-5 h-5" />
+                      </div>
+                    )}
                   </div>
-                  <h2 className="text-lg font-bold text-gray-900 mt-0.5">{detail.item.description}</h2>
-                  <div className="text-xs text-gray-500 mt-1">
-                    {[detail.item.group_name, detail.item.supplier_name, detail.item.obsolete ? 'Obsolete' : 'Active']
-                      .filter(Boolean)
-                      .join(' · ')}
+                  <div className="min-w-0">
+                    <div className="text-xs font-mono text-gray-500">
+                      PLU {detail.item.plu}
+                      {detail.item.sku ? ` · SKU ${detail.item.sku}` : ''}
+                      {detail.item.barcode ? ` · Barcode ${detail.item.barcode}` : ''}
+                    </div>
+                    <h2 className="text-lg font-bold text-gray-900 mt-0.5">{detail.item.description}</h2>
+                    <div className="text-xs text-gray-500 mt-1">
+                      {[detail.item.group_name, detail.item.supplier_name, detail.item.obsolete ? 'Obsolete' : 'Active']
+                        .filter(Boolean)
+                        .join(' · ')}
+                    </div>
+                    {isManagerOrOwner && (
+                      <div className="mt-2 flex flex-wrap items-center gap-2">
+                        <input
+                          ref={photoInputRef}
+                          type="file"
+                          accept="image/jpeg,image/png,image/webp"
+                          onChange={handlePhotoUpload}
+                          className="hidden"
+                        />
+                        <button
+                          type="button"
+                          disabled={uploadingPhoto}
+                          onClick={() => photoInputRef.current?.click()}
+                          className="text-xs font-medium text-[#0F766E] hover:underline inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                        >
+                          <Camera className="w-3.5 h-3.5" />
+                          <span>
+                            {uploadingPhoto
+                              ? 'Uploading...'
+                              : detail.item.photo_key
+                                ? 'Replace photo'
+                                : 'Upload photo'}
+                          </span>
+                        </button>
+                        {detail.item.photo_key && (
+                          <button
+                            type="button"
+                            disabled={uploadingPhoto}
+                            onClick={handlePhotoDelete}
+                            className="text-xs font-medium text-red-600 hover:underline inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                            <span>Remove</span>
+                          </button>
+                        )}
+                      </div>
+                    )}
                   </div>
                 </div>
                 <button
@@ -538,7 +664,7 @@ export function StockView({ initialItemId, onClearInitialItem, onCreatePOForItem
                     setSelectedId(null);
                     setDetail(null);
                   }}
-                  className="p-1.5 text-gray-400 hover:text-gray-700 cursor-pointer"
+                  className="p-1.5 text-gray-400 hover:text-gray-700 cursor-pointer shrink-0"
                 >
                   <X className="w-5 h-5" />
                 </button>
