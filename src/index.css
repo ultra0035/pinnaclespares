@@ -1,0 +1,123 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  --color-sidebar: #10241E;
+  --color-sidebar-hover: #1A362E;
+  --color-sidebar-active: #0F766E;
+  --color-accent: #0F766E;
+  --color-accent-hover: #0D615B;
+  --color-canvas: #F4F6F3;
+  --color-surface: #FFFFFF;
+  --color-border: #DDE3DC;
+}
+
+@layer base {
+  html, body {
+    font-family: var(--font-sans);
+    background-color: #F4F6F3;
+    color: #111827;
+  }
+
+  button, a, input, select, textarea {
+    outline-color: #0F766E;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+@media print {
+  html,
+  body {
+    background: #FFFFFF !important;
+    color: #000000 !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+  }
+
+  /* When the print preview modal is open, hide the entire underlying app shell */
+  body.receipt-print-active > #root {
+    display: none !important;
+  }
+
+  .no-print {
+    display: none !important;
+  }
+
+  .receipt-print-portal {
+    position: static !important;
+    inset: auto !important;
+    display: block !important;
+    width: 100% !important;
+    height: auto !important;
+    overflow: visible !important;
+    background: #FFFFFF !important;
+    padding: 0 !important;
+    margin: 0 !important;
+  }
+
+  .receipt-print-dialog {
+    position: static !important;
+    max-width: none !important;
+    max-height: none !important;
+    width: 100% !important;
+    border: none !important;
+    border-radius: 0 !important;
+    box-shadow: none !important;
+    overflow: visible !important;
+    background: #FFFFFF !important;
+  }
+
+  .receipt-print-stage {
+    display: block !important;
+    overflow: visible !important;
+    padding: 0 !important;
+    margin: 0 !important;
+    background: #FFFFFF !important;
+  }
+
+  .print-sheet-a5 {
+    width: 148mm !important;
+    max-width: 148mm !important;
+    min-height: 204mm !important;
+    margin: 0 auto !important;
+    padding: 9mm 10mm !important;
+    border: none !important;
+    box-shadow: none !important;
+    background: #FFFFFF !important;
+    color: #000000 !important;
+    box-sizing: border-box !important;
+  }
+
+  .print-sheet-thermal {
+    width: 80mm !important;
+    max-width: 80mm !important;
+    min-height: auto !important;
+    margin: 0 !important;
+    padding: 3mm 4mm 8mm 4mm !important;
+    border: none !important;
+    box-shadow: none !important;
+    background: #FFFFFF !important;
+    color: #000000 !important;
+    font-size: 11px !important;
+    line-height: 1.35 !important;
+    box-sizing: border-box !important;
+  }
+
+  .print-sheet-a5 thead,
+  .print-sheet-thermal thead {
+    display: table-header-group;
+  }
+
+  .print-sheet-a5 tr,
+  .print-sheet-thermal .thermal-item-row,
+  .print-avoid-break {
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+}

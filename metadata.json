@@ -1,0 +1,6 @@
+{
+  "name": "Pinnacle Spares POS",
+  "description": "Point of Sale and stock management system for Pinnacle Spares motorcycle parts shop in South Africa.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
