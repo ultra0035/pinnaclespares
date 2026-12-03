@@ -3,12 +3,17 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { hashSecret } from './auth.ts';
 
-const DATA_DIR = path.resolve(process.cwd(), 'data');
-if (!fs.existsSync(DATA_DIR)) {
-  fs.mkdirSync(DATA_DIR, { recursive: true });
+const isVercel = Boolean(process.env.VERCEL);
+const DEFAULT_DATA_DIR = isVercel
+  ? path.join('/tmp', 'pinnacle-spares')
+  : path.resolve(process.cwd(), 'data');
+const DB_PATH = process.env.DB_PATH || path.join(DEFAULT_DATA_DIR, 'pinnacle-spares.sqlite');
+const DB_DIR = path.dirname(DB_PATH);
+
+if (!fs.existsSync(DB_DIR)) {
+  fs.mkdirSync(DB_DIR, { recursive: true });
 }
 
-const DB_PATH = path.join(DATA_DIR, 'pinnacle-spares.sqlite');
 export const db = new Database(DB_PATH);
 
 db.pragma('journal_mode = WAL');
