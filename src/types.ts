@@ -23,6 +23,9 @@ export interface StockItem {
   barcode: string;
   description: string;
   alt_description: string;
+  super_group_id?: number | null;
+  super_group_name?: string;
+  group_id?: number | null;
   group_name: string;
   supplier_id: number | null;
   supplier_name: string | null;
@@ -168,8 +171,10 @@ export interface SaleDetail {
   created_at: string;
   completed_at: string | null;
   voided_at: string | null;
-  lines: SaleLine[];
+  lines: Array<SaleLine & { refunded_qty?: number }>;
   payments: SalePayment[];
+  comments?: SaleComment[];
+  refunds?: Refund[];
 }
 
 export interface SaleSummary {
@@ -200,6 +205,167 @@ export type NavSection =
   | 'customers'
   | 'suppliers'
   | 'purchasing'
-  | 'cashup'
   | 'reports'
   | 'users';
+
+export interface SuperGroup {
+  id: number;
+  name: string;
+  description: string;
+  group_count?: number;
+  item_count?: number;
+  created_at: string;
+}
+
+export interface GroupItem {
+  id: number;
+  super_group_id: number;
+  super_group_name: string;
+  name: string;
+  description: string;
+  item_count?: number;
+  created_at: string;
+}
+
+export interface StockLayer {
+  id: number;
+  item_id: number;
+  source_type: 'opening' | 'grv' | 'adjustment' | 'refund';
+  source_id: number | null;
+  reference: string;
+  qty_initial: number;
+  qty_remaining: number;
+  unit_cost: number;
+  received_at: string;
+  note: string;
+}
+
+export interface SaleComment {
+  id: number;
+  sale_id: number;
+  author_id: number;
+  author_name: string;
+  body: string;
+  created_at: string;
+}
+
+export interface RefundLine {
+  id: number;
+  sale_line_id: number;
+  item_id: number;
+  plu?: string;
+  description: string;
+  qty: number;
+  unit_price: number;
+  unit_cost?: number | null;
+  line_total: number;
+  restock: boolean;
+  reason: string;
+}
+
+export interface Refund {
+  id: number;
+  credit_note_no: string;
+  sale_id: number;
+  invoice_no?: string | null;
+  doc_no?: string;
+  customer_id: number;
+  customer_name?: string;
+  customer_account_no?: string;
+  method: 'cash' | 'card' | 'eft' | 'account';
+  total: number;
+  reason: string;
+  created_by_name: string;
+  created_at: string;
+  lines?: RefundLine[];
+}
+
+export interface ItemFullHistory {
+  fifo_layers?: StockLayer[];
+  movements: StockMovement[];
+  price_history?: PriceHistoryEntry[];
+  purchase_orders?: Array<{
+    id: number;
+    po_no: string;
+    status: string;
+    supplier_name: string;
+    qty: number;
+    received_qty: number;
+    unit_cost: number;
+    created_at: string;
+  }>;
+  grvs?: Array<{
+    id: number;
+    grv_no: string;
+    supplier_name: string;
+    supplier_invoice_no: string;
+    qty: number;
+    unit_cost: number;
+    received_at: string;
+  }>;
+  sales: Array<{
+    sale_id: number;
+    doc_no: string;
+    invoice_no: string | null;
+    status: 'quote' | 'completed' | 'void';
+    customer_name: string;
+    qty: number;
+    unit_price: number;
+    unit_cost?: number | null;
+    line_total: number;
+    created_at: string;
+    completed_at: string | null;
+  }>;
+  refunds: Array<{
+    refund_id: number;
+    credit_note_no: string;
+    invoice_no: string | null;
+    customer_name: string;
+    qty: number;
+    line_total: number;
+    restock: boolean;
+    reason: string;
+    created_at: string;
+  }>;
+}
+
+export interface ReportsOverview {
+  kpis: {
+    gross_revenue: number;
+    refunds_total: number;
+    refund_count: number;
+    restocked_qty: number;
+    faulty_qty: number;
+    net_revenue: number;
+    discount_total: number;
+    invoice_count: number;
+    avg_basket: number;
+    fifo_cogs: number | null;
+    gross_profit: number | null;
+    gp_pct: number | null;
+    open_quotes_count: number;
+    open_quotes_value: number;
+    low_stock_count: number;
+    stock_value: number | null;
+    receivables_balance: number;
+  };
+  daily_trend: Array<{
+    day: string;
+    sales_count: number;
+    revenue: number;
+    cogs: number | null;
+  }>;
+  super_group_breakdown: Array<{
+    super_group_id: number | null;
+    super_group_name: string;
+    qty_sold: number;
+    revenue: number;
+    cogs: number | null;
+    gp: number | null;
+    gp_pct: number | null;
+  }>;
+  payment_methods: Array<{
+    method: string;
+    total: number;
+  }>;
+}

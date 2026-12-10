@@ -10,12 +10,25 @@ import {
   X,
   Camera,
   Trash2,
+  Layers,
+  DollarSign,
 } from 'lucide-react';
 import { apiRequest, apiUpload } from '../lib/api';
 import { formatDateTime, formatQty, formatRand } from '../lib/format';
 import { useAuth } from '../context/AuthContext';
 import { useRealtimeSignal } from '../hooks/useNeonRealtime';
-import type { PriceHistoryEntry, PriceTier, StockItem, StockMovement, Supplier } from '../types';
+import { DeleteConfirmModal } from './DeleteConfirmModal';
+import type {
+  GroupItem,
+  ItemFullHistory,
+  PriceHistoryEntry,
+  PriceTier,
+  StockItem,
+  StockLayer,
+  StockMovement,
+  SuperGroup,
+  Supplier,
+} from '../types';
 
 interface StockViewProps {
   initialItemId?: number | null;
@@ -28,8 +41,12 @@ export function StockView({ initialItemId, onClearInitialItem, onCreatePOForItem
 
   const [items, setItems] = useState<StockItem[]>([]);
   const [suppliers, setSuppliers] = useState<Supplier[]>([]);
+  const [superGroups, setSuperGroups] = useState<SuperGroup[]>([]);
+  const [groups, setGroups] = useState<GroupItem[]>([]);
   const [q, setQ] = useState('');
   const [filter, setFilter] = useState<'all' | 'low_stock' | 'obsolete'>('all');
+  const [filterSuperGroupId, setFilterSuperGroupId] = useState('');
+  const [filterGroupId, setFilterGroupId] = useState('');
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
 
@@ -40,7 +57,8 @@ export function StockView({ initialItemId, onClearInitialItem, onCreatePOForItem
     movements: StockMovement[];
     price_history?: PriceHistoryEntry[];
   } | null>(null);
-  const [detailTab, setDetailTab] = useState<'movements' | 'prices'>('movements');
+  const [fullHistory, setFullHistory] = useState<ItemFullHistory | null>(null);
+  const [detailTab, setDetailTab] = useState<'fifo' | 'movements' | 'purchasing' | 'sales' | 'refunds' | 'prices'>('movements');
   const [uploadingPhoto, setUploadingPhoto] = useState(false);
   const photoInputRef = useRef<HTMLInputElement>(null);
 
@@ -55,6 +73,27 @@ export function StockView({ initialItemId, onClearInitialItem, onCreatePOForItem
   const [newPromoPrice, setNewPromoPrice] = useState('');
   const [priceNote, setPriceNote] = useState('');
 
+  // FIFO / Unit Cost edit modal
+  const [showCostModal, setShowCostModal] = useState(false);
+  const [editCostLayer, setEditCostLayer] = useState<StockLayer | null>(null);
+  const [newUnitCost, setNewUnitCost] = useState('');
+  const [costNote, setCostNote] = useState('');
+
+  // Super Groups & Groups management modal
+  const [showCategoriesModal, setShowCategoriesModal] = useState(false);
+  const [newSuperGroupName, setNewSuperGroupName] = useState('');
+  const [newGroupName, setNewGroupName] = useState('');
+  const [newGroupSuperGroupId, setNewGroupSuperGroupId] = useState('');
+
+  // Password-gated delete modal
+  const [deleteTarget, setDeleteTarget] = useState<{
+    title: string;
+    targetName: string;
+    endpoint: string;
+    warningText?: string;
+    onSuccess: () => Promise<void> | void;
+  } | null>(null);
+
   const [showItemForm, setShowItemForm] = useState(false);
   const [editingItem, setEditingItem] = useState<StockItem | null>(null);
   const [formState, setFormState] = useState({
@@ -63,6 +102,8 @@ export function StockView({ initialItemId, onClearInitialItem, onCreatePOForItem
     barcode: '',
     description: '',
     alt_description: '',
+    super_group_id: '',
+    group_id: '',
     group_name: '',
     supplier_id: '',
     sell_price: '',
@@ -81,6 +122,19 @@ export function StockView({ initialItemId, onClearInitialItem, onCreatePOForItem
   const [stockTakeNote, setStockTakeNote] = useState('');
   const [saving, setSaving] = useState(false);
 
+  const loadCategories = useCallback(async () => {
+    try {
+      const [sgRes, gRes] = await Promise.all([
+        apiRequest<{ super_groups: SuperGroup[] }>('/super-groups'),
+        apiRequest<{ groups: GroupItem[] }>('/groups'),
+      ]);
+      setSuperGroups(sgRes.super_groups);
+      setGroups(gRes.groups);
+    } catch {
+      // non-fatal
+    }
+  }, []);
+
   const loadItems = useCallback(async (silent = false) => {
     if (!silent) setLoading(true);
     setError('');
@@ -88,6 +142,8 @@ export function StockView({ initialItemId, onClearInitialItem, onCreatePOForItem
       const params = new URLSearchParams();
       if (q.trim()) params.set('q', q.trim());
       params.set('filter', filter);
+      if (filterSuperGroupId) params.set('super_group_id', filterSuperGroupId);
+      if (filterGroupId) params.set('group_id', filterGroupId);
       const res = await apiRequest<{ items: StockItem[] }>(`/items?${params.toString()}`);
       setItems(res.items);
     } catch (err: unknown) {
@@ -95,20 +151,28 @@ export function StockView({ initialItemId, onClearInitialItem, onCreatePOForItem
     } finally {
       if (!silent) setLoading(false);
     }
-  }, [q, filter]);
+  }, [q, filter, filterSuperGroupId, filterGroupId]);
 
   const loadDetail = useCallback(async (itemId: number) => {
     try {
-      const res = await apiRequest<{
-        item: StockItem;
-        movements: StockMovement[];
-        price_history?: PriceHistoryEntry[];
-      }>(`/items/${itemId}`);
+      const [res, hist] = await Promise.all([
+        apiRequest<{
+          item: StockItem;
+          movements: StockMovement[];
+          price_history?: PriceHistoryEntry[];
+        }>(`/items/${itemId}`),
+        apiRequest<ItemFullHistory>(`/items/${itemId}/history`),
+      ]);
       setDetail(res);
+      setFullHistory(hist);
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Failed to load item details.');
     }
   }, []);
+
+  useEffect(() => {
+    loadCategories();
+  }, [loadCategories]);
 
   useEffect(() => {
     if (!isManagerOrOwner) return;
@@ -186,6 +250,8 @@ export function StockView({ initialItemId, onClearInitialItem, onCreatePOForItem
       barcode: '',
       description: '',
       alt_description: '',
+      super_group_id: '',
+      group_id: '',
       group_name: '',
       supplier_id: '',
       sell_price: '',
@@ -208,6 +274,8 @@ export function StockView({ initialItemId, onClearInitialItem, onCreatePOForItem
       barcode: item.barcode,
       description: item.description,
       alt_description: item.alt_description,
+      super_group_id: item.super_group_id ? String(item.super_group_id) : '',
+      group_id: item.group_id ? String(item.group_id) : '',
       group_name: item.group_name,
       supplier_id: item.supplier_id ? String(item.supplier_id) : '',
       sell_price: String(item.sell_price),
@@ -233,6 +301,8 @@ export function StockView({ initialItemId, onClearInitialItem, onCreatePOForItem
         barcode: formState.barcode,
         description: formState.description,
         alt_description: formState.alt_description,
+        super_group_id: formState.super_group_id ? Number(formState.super_group_id) : null,
+        group_id: formState.group_id ? Number(formState.group_id) : null,
         group_name: formState.group_name,
         supplier_id: formState.supplier_id ? Number(formState.supplier_id) : null,
         sell_price: Number(formState.sell_price),
@@ -257,6 +327,75 @@ export function StockView({ initialItemId, onClearInitialItem, onCreatePOForItem
       setShowItemForm(false);
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Could not save item.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleCostSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!detail) return;
+    const parsedCost = Number(newUnitCost);
+    if (!Number.isFinite(parsedCost) || parsedCost < 0) {
+      setError('Unit cost must be a valid non-negative number.');
+      return;
+    }
+    setSaving(true);
+    setError('');
+    try {
+      if (editCostLayer) {
+        await apiRequest(`/stock-layers/${editCostLayer.id}/cost`, {
+          method: 'PUT',
+          body: { unit_cost: parsedCost, note: costNote },
+        });
+      } else {
+        await apiRequest(`/items/${detail.item.id}/cost`, {
+          method: 'PUT',
+          body: { unit_cost: parsedCost, note: costNote },
+        });
+      }
+      setShowCostModal(false);
+      setEditCostLayer(null);
+      setNewUnitCost('');
+      setCostNote('');
+      await Promise.all([loadItems(true), loadDetail(detail.item.id)]);
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Could not update unit cost.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleCreateSuperGroup = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newSuperGroupName.trim()) return;
+    setSaving(true);
+    setError('');
+    try {
+      await apiRequest('/super-groups', { method: 'POST', body: { name: newSuperGroupName.trim() } });
+      setNewSuperGroupName('');
+      await loadCategories();
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Could not create super group.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleCreateGroup = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newGroupName.trim() || !newGroupSuperGroupId) return;
+    setSaving(true);
+    setError('');
+    try {
+      await apiRequest('/groups', {
+        method: 'POST',
+        body: { super_group_id: Number(newGroupSuperGroupId), name: newGroupName.trim() },
+      });
+      setNewGroupName('');
+      await loadCategories();
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Could not create group.');
     } finally {
       setSaving(false);
     }
@@ -347,7 +486,18 @@ export function StockView({ initialItemId, onClearInitialItem, onCreatePOForItem
           </p>
         </div>
         {isManagerOrOwner && (
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                setNewGroupSuperGroupId(superGroups[0]?.id ? String(superGroups[0].id) : '');
+                setShowCategoriesModal(true);
+              }}
+              className="min-h-[44px] px-4 py-2 rounded-lg border border-[#DDE3DC] bg-white hover:bg-gray-50 text-gray-800 text-sm font-medium flex items-center gap-2 cursor-pointer"
+            >
+              <Layers className="w-4 h-4 text-[#0F766E]" />
+              <span>Categories</span>
+            </button>
             <button
               type="button"
               onClick={() => {
@@ -492,6 +642,35 @@ export function StockView({ initialItemId, onClearInitialItem, onCreatePOForItem
                   </button>
                 ))}
               </div>
+              <select
+                value={filterSuperGroupId}
+                onChange={(e) => {
+                  setFilterSuperGroupId(e.target.value);
+                  setFilterGroupId('');
+                }}
+                className="h-11 px-3 rounded-lg border border-gray-300 bg-white text-xs text-gray-700"
+              >
+                <option value="">All Super Groups</option>
+                {superGroups.map((sg) => (
+                  <option key={sg.id} value={sg.id}>
+                    {sg.name}
+                  </option>
+                ))}
+              </select>
+              <select
+                value={filterGroupId}
+                onChange={(e) => setFilterGroupId(e.target.value)}
+                className="h-11 px-3 rounded-lg border border-gray-300 bg-white text-xs text-gray-700"
+              >
+                <option value="">All Groups</option>
+                {groups
+                  .filter((g) => !filterSuperGroupId || String(g.super_group_id) === filterSuperGroupId)
+                  .map((g) => (
+                    <option key={g.id} value={g.id}>
+                      {g.name}
+                    </option>
+                  ))}
+              </select>
             </div>
 
             <div className="bg-white rounded-xl border border-[#DDE3DC] overflow-hidden">
@@ -756,6 +935,27 @@ export function StockView({ initialItemId, onClearInitialItem, onCreatePOForItem
                     <Tag className="w-3.5 h-3.5 text-[#0F766E]" />
                     <span>Edit price</span>
                   </button>
+                  {canSeeCosts && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEditCostLayer(null);
+                        setNewUnitCost(
+                          detail.item.last_cost !== null && detail.item.last_cost !== undefined
+                            ? String(detail.item.last_cost)
+                            : detail.item.avg_cost !== null && detail.item.avg_cost !== undefined
+                              ? String(detail.item.avg_cost)
+                              : ''
+                        );
+                        setCostNote('');
+                        setShowCostModal(true);
+                      }}
+                      className="min-h-[40px] px-3 py-1.5 rounded-lg border border-gray-300 bg-white hover:bg-gray-50 text-xs font-medium text-gray-800 inline-flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <DollarSign className="w-3.5 h-3.5 text-[#0F766E]" />
+                      <span>Edit unit cost</span>
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() => openEditItem(detail.item)}
@@ -774,38 +974,315 @@ export function StockView({ initialItemId, onClearInitialItem, onCreatePOForItem
                       <span>New purchase order</span>
                     </button>
                   )}
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setDeleteTarget({
+                        title: 'Delete Stock Item',
+                        targetName: `${detail.item.plu} · ${detail.item.description}`,
+                        endpoint: `/items/${detail.item.id}`,
+                        warningText:
+                          'Deletes this item, its FIFO cost layers, stock movements, price history, and line references.',
+                        onSuccess: async () => {
+                          setDeleteTarget(null);
+                          setSelectedId(null);
+                          setDetail(null);
+                          setFullHistory(null);
+                          await loadItems();
+                        },
+                      })
+                    }
+                    className="min-h-[40px] px-3 py-1.5 rounded-lg border border-red-200 bg-red-50 hover:bg-red-100 text-xs font-medium text-red-700 inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    <span>Delete item</span>
+                  </button>
                 </div>
               )}
 
-              {/* Movement & Price History Tabs */}
-              <div className="px-5 pt-3 border-b border-gray-200 flex gap-4">
+              {/* Item 360 History Tabs */}
+              <div className="px-5 pt-3 border-b border-gray-200 flex flex-wrap gap-4">
+                {canSeeCosts && (
+                  <button
+                    type="button"
+                    onClick={() => setDetailTab('fifo')}
+                    className={`pb-2.5 text-xs font-semibold border-b-2 cursor-pointer whitespace-nowrap ${
+                      detailTab === 'fifo'
+                        ? 'border-[#0F766E] text-[#0F766E]'
+                        : 'border-transparent text-gray-500 hover:text-gray-800'
+                    }`}
+                  >
+                    FIFO Layers ({fullHistory?.fifo_layers?.length ?? 0})
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => setDetailTab('movements')}
-                  className={`pb-2.5 text-xs font-semibold border-b-2 cursor-pointer ${
-                    !isManagerOrOwner || detailTab === 'movements'
+                  className={`pb-2.5 text-xs font-semibold border-b-2 cursor-pointer whitespace-nowrap ${
+                    detailTab === 'movements'
                       ? 'border-[#0F766E] text-[#0F766E]'
                       : 'border-transparent text-gray-500 hover:text-gray-800'
                   }`}
                 >
-                  Movement history ({detail.movements.length})
+                  Movements ({detail.movements.length})
+                </button>
+                {canSeeCosts && (
+                  <button
+                    type="button"
+                    onClick={() => setDetailTab('purchasing')}
+                    className={`pb-2.5 text-xs font-semibold border-b-2 cursor-pointer whitespace-nowrap ${
+                      detailTab === 'purchasing'
+                        ? 'border-[#0F766E] text-[#0F766E]'
+                        : 'border-transparent text-gray-500 hover:text-gray-800'
+                    }`}
+                  >
+                    POs & GRVs ({(fullHistory?.purchase_orders?.length ?? 0) + (fullHistory?.grvs?.length ?? 0)})
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setDetailTab('sales')}
+                  className={`pb-2.5 text-xs font-semibold border-b-2 cursor-pointer whitespace-nowrap ${
+                    detailTab === 'sales'
+                      ? 'border-[#0F766E] text-[#0F766E]'
+                      : 'border-transparent text-gray-500 hover:text-gray-800'
+                  }`}
+                >
+                  Quotes & Invoices ({fullHistory?.sales.length ?? 0})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setDetailTab('refunds')}
+                  className={`pb-2.5 text-xs font-semibold border-b-2 cursor-pointer whitespace-nowrap ${
+                    detailTab === 'refunds'
+                      ? 'border-[#0F766E] text-[#0F766E]'
+                      : 'border-transparent text-gray-500 hover:text-gray-800'
+                  }`}
+                >
+                  Refunds ({fullHistory?.refunds.length ?? 0})
                 </button>
                 {isManagerOrOwner && (
                   <button
                     type="button"
                     onClick={() => setDetailTab('prices')}
-                    className={`pb-2.5 text-xs font-semibold border-b-2 cursor-pointer ${
+                    className={`pb-2.5 text-xs font-semibold border-b-2 cursor-pointer whitespace-nowrap ${
                       detailTab === 'prices'
                         ? 'border-[#0F766E] text-[#0F766E]'
                         : 'border-transparent text-gray-500 hover:text-gray-800'
                     }`}
                   >
-                    Price history ({(detail.price_history ?? []).length})
+                    Prices ({(detail.price_history ?? []).length})
                   </button>
                 )}
               </div>
 
-              {!isManagerOrOwner || detailTab === 'movements' ? (
+              {detailTab === 'fifo' && canSeeCosts ? (
+                <div className="max-h-80 overflow-y-auto">
+                  {(fullHistory?.fifo_layers ?? []).length === 0 ? (
+                    <div className="py-8 text-center text-xs text-gray-500">No FIFO cost layers recorded yet.</div>
+                  ) : (
+                    <table className="w-full text-xs">
+                      <thead>
+                        <tr className="border-b border-gray-200 bg-gray-50 text-left text-gray-500">
+                          <th className="py-2 px-4 font-medium">Received</th>
+                          <th className="py-2 px-3 font-medium">Source</th>
+                          <th className="py-2 px-3 font-medium text-right">Initial</th>
+                          <th className="py-2 px-3 font-medium text-right">Remaining</th>
+                          <th className="py-2 px-3 font-medium text-right">Unit Cost</th>
+                          {isManagerOrOwner && <th className="py-2 px-4 font-medium text-right">Action</th>}
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-gray-100">
+                        {(fullHistory?.fifo_layers ?? []).map((layer) => (
+                          <tr key={layer.id} className={layer.qty_remaining <= 0 ? 'opacity-60' : ''}>
+                            <td className="py-2.5 px-4 text-gray-600 tabular-nums whitespace-nowrap">
+                              {formatDateTime(layer.received_at)}
+                            </td>
+                            <td className="py-2.5 px-3">
+                              <div className="font-mono font-medium text-gray-800">{layer.reference || layer.source_type}</div>
+                              {layer.note && <div className="text-[11px] text-gray-500">{layer.note}</div>}
+                            </td>
+                            <td className="py-2.5 px-3 text-right font-mono tabular-nums text-gray-600">
+                              {formatQty(layer.qty_initial)}
+                            </td>
+                            <td className="py-2.5 px-3 text-right font-mono tabular-nums font-semibold text-gray-900">
+                              {formatQty(layer.qty_remaining)}
+                            </td>
+                            <td className="py-2.5 px-3 text-right font-mono tabular-nums font-semibold text-emerald-700">
+                              {formatRand(layer.unit_cost)}
+                            </td>
+                            {isManagerOrOwner && (
+                              <td className="py-2.5 px-4 text-right">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setEditCostLayer(layer);
+                                    setNewUnitCost(String(layer.unit_cost));
+                                    setCostNote('');
+                                    setShowCostModal(true);
+                                  }}
+                                  className="text-xs font-medium text-[#0F766E] hover:underline cursor-pointer"
+                                >
+                                  Edit cost
+                                </button>
+                              </td>
+                            )}
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  )}
+                </div>
+              ) : detailTab === 'purchasing' && canSeeCosts ? (
+                <div className="max-h-80 overflow-y-auto divide-y divide-gray-100">
+                  <div className="p-4">
+                    <div className="text-xs font-semibold text-gray-700 mb-2">
+                      Purchase Orders ({fullHistory?.purchase_orders?.length ?? 0})
+                    </div>
+                    {(fullHistory?.purchase_orders ?? []).length === 0 ? (
+                      <div className="text-xs text-gray-400">No purchase orders for this item.</div>
+                    ) : (
+                      <table className="w-full text-xs">
+                        <thead>
+                          <tr className="text-left text-gray-500 border-b border-gray-200">
+                            <th className="py-1.5">PO #</th>
+                            <th className="py-1.5">Supplier</th>
+                            <th className="py-1.5">Status</th>
+                            <th className="py-1.5 text-right">Ord / Rec</th>
+                            <th className="py-1.5 text-right">Unit Cost</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-gray-100">
+                          {(fullHistory?.purchase_orders ?? []).map((po, idx) => (
+                            <tr key={`${po.id}-${idx}`}>
+                              <td className="py-2 font-mono font-semibold text-gray-900">{po.po_no}</td>
+                              <td className="py-2 text-gray-700">{po.supplier_name}</td>
+                              <td className="py-2 capitalize text-gray-600">{po.status}</td>
+                              <td className="py-2 text-right font-mono tabular-nums">
+                                {formatQty(po.qty)} / {formatQty(po.received_qty)}
+                              </td>
+                              <td className="py-2 text-right font-mono tabular-nums">{formatRand(po.unit_cost)}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    )}
+                  </div>
+                  <div className="p-4">
+                    <div className="text-xs font-semibold text-gray-700 mb-2">
+                      Goods Received Vouchers ({fullHistory?.grvs?.length ?? 0})
+                    </div>
+                    {(fullHistory?.grvs ?? []).length === 0 ? (
+                      <div className="text-xs text-gray-400">No GRVs recorded for this item.</div>
+                    ) : (
+                      <table className="w-full text-xs">
+                        <thead>
+                          <tr className="text-left text-gray-500 border-b border-gray-200">
+                            <th className="py-1.5">GRV #</th>
+                            <th className="py-1.5">Supplier</th>
+                            <th className="py-1.5">Date</th>
+                            <th className="py-1.5 text-right">Qty</th>
+                            <th className="py-1.5 text-right">Unit Cost</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-gray-100">
+                          {(fullHistory?.grvs ?? []).map((g, idx) => (
+                            <tr key={`${g.id}-${idx}`}>
+                              <td className="py-2 font-mono font-semibold text-gray-900">{g.grv_no}</td>
+                              <td className="py-2 text-gray-700">{g.supplier_name}</td>
+                              <td className="py-2 text-gray-500 tabular-nums">{formatDateTime(g.received_at)}</td>
+                              <td className="py-2 text-right font-mono tabular-nums text-emerald-700">
+                                +{formatQty(g.qty)}
+                              </td>
+                              <td className="py-2 text-right font-mono tabular-nums font-semibold">
+                                {formatRand(g.unit_cost)}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    )}
+                  </div>
+                </div>
+              ) : detailTab === 'sales' ? (
+                <div className="max-h-80 overflow-y-auto">
+                  {(fullHistory?.sales ?? []).length === 0 ? (
+                    <div className="py-8 text-center text-xs text-gray-500">No quotes or invoices for this item.</div>
+                  ) : (
+                    <table className="w-full text-xs">
+                      <thead>
+                        <tr className="border-b border-gray-200 bg-gray-50 text-left text-gray-500">
+                          <th className="py-2 px-4 font-medium">Document</th>
+                          <th className="py-2 px-3 font-medium">Customer</th>
+                          <th className="py-2 px-3 font-medium">Status</th>
+                          <th className="py-2 px-3 font-medium text-right">Qty</th>
+                          <th className="py-2 px-4 font-medium text-right">Total</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-gray-100">
+                        {(fullHistory?.sales ?? []).map((s, idx) => (
+                          <tr key={`${s.sale_id}-${idx}`}>
+                            <td className="py-2.5 px-4 font-mono font-semibold text-gray-900">
+                              {s.invoice_no || s.doc_no}
+                              <div className="text-[11px] font-sans font-normal text-gray-400">
+                                {formatDateTime(s.completed_at || s.created_at)}
+                              </div>
+                            </td>
+                            <td className="py-2.5 px-3 text-gray-700">{s.customer_name}</td>
+                            <td className="py-2.5 px-3 capitalize text-gray-600">{s.status}</td>
+                            <td className="py-2.5 px-3 text-right font-mono tabular-nums">{formatQty(s.qty)}</td>
+                            <td className="py-2.5 px-4 text-right font-mono tabular-nums font-semibold">
+                              {formatRand(s.line_total)}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  )}
+                </div>
+              ) : detailTab === 'refunds' ? (
+                <div className="max-h-80 overflow-y-auto">
+                  {(fullHistory?.refunds ?? []).length === 0 ? (
+                    <div className="py-8 text-center text-xs text-gray-500">No refunds recorded for this item.</div>
+                  ) : (
+                    <table className="w-full text-xs">
+                      <thead>
+                        <tr className="border-b border-gray-200 bg-gray-50 text-left text-gray-500">
+                          <th className="py-2 px-4 font-medium">Credit Note</th>
+                          <th className="py-2 px-3 font-medium">Customer</th>
+                          <th className="py-2 px-3 font-medium">Disposition</th>
+                          <th className="py-2 px-3 font-medium text-right">Qty</th>
+                          <th className="py-2 px-4 font-medium text-right">Amount</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-gray-100">
+                        {(fullHistory?.refunds ?? []).map((r, idx) => (
+                          <tr key={`${r.refund_id}-${idx}`}>
+                            <td className="py-2.5 px-4 font-mono font-semibold text-gray-900">
+                              {r.credit_note_no}
+                              <div className="text-[11px] font-sans font-normal text-gray-400">{r.reason}</div>
+                            </td>
+                            <td className="py-2.5 px-3 text-gray-700">{r.customer_name}</td>
+                            <td className="py-2.5 px-3">
+                              <span
+                                className={`px-2 py-0.5 rounded-full text-[10px] font-medium ${
+                                  r.restock ? 'bg-emerald-50 text-emerald-700' : 'bg-red-50 text-red-700'
+                                }`}
+                              >
+                                {r.restock ? 'Restocked' : 'Faulty / Write-off'}
+                              </span>
+                            </td>
+                            <td className="py-2.5 px-3 text-right font-mono tabular-nums">{formatQty(r.qty)}</td>
+                            <td className="py-2.5 px-4 text-right font-mono tabular-nums font-semibold">
+                              {formatRand(r.line_total)}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  )}
+                </div>
+              ) : detailTab === 'movements' || !isManagerOrOwner ? (
                 <div className="max-h-80 overflow-y-auto">
                   <table className="w-full text-xs">
                     <thead>
@@ -1102,23 +1579,13 @@ export function StockView({ initialItemId, onClearInitialItem, onCreatePOForItem
                 />
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
                   <label className="block text-xs font-medium text-gray-700 mb-1">Alt description</label>
                   <input
                     type="text"
                     value={formState.alt_description}
                     onChange={(e) => setFormState({ ...formState, alt_description: e.target.value })}
-                    className="w-full h-11 px-3 rounded-lg border border-gray-300 text-sm"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-medium text-gray-700 mb-1">Group</label>
-                  <input
-                    type="text"
-                    value={formState.group_name}
-                    onChange={(e) => setFormState({ ...formState, group_name: e.target.value })}
-                    placeholder="Brakes, Cables, Electrical..."
                     className="w-full h-11 px-3 rounded-lg border border-gray-300 text-sm"
                   />
                 </div>
@@ -1135,6 +1602,60 @@ export function StockView({ initialItemId, onClearInitialItem, onCreatePOForItem
                         {s.code} · {s.name}
                       </option>
                     ))}
+                  </select>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-medium text-gray-700 mb-1">Super Group</label>
+                  <select
+                    value={formState.super_group_id}
+                    onChange={(e) => {
+                      const sgId = e.target.value;
+                      const currentGroup = groups.find((g) => String(g.id) === formState.group_id);
+                      const keepGroup = currentGroup && String(currentGroup.super_group_id) === sgId;
+                      setFormState({
+                        ...formState,
+                        super_group_id: sgId,
+                        group_id: keepGroup ? formState.group_id : '',
+                        group_name: keepGroup ? formState.group_name : '',
+                      });
+                    }}
+                    className="w-full h-11 px-3 rounded-lg border border-gray-300 bg-white text-sm"
+                  >
+                    <option value="">Uncategorized</option>
+                    {superGroups.map((sg) => (
+                      <option key={sg.id} value={sg.id}>
+                        {sg.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-gray-700 mb-1">Group</label>
+                  <select
+                    value={formState.group_id}
+                    onChange={(e) => {
+                      const gId = e.target.value;
+                      const g = groups.find((x) => String(x.id) === gId);
+                      setFormState({
+                        ...formState,
+                        super_group_id: g ? String(g.super_group_id) : formState.super_group_id,
+                        group_id: gId,
+                        group_name: g ? g.name : '',
+                      });
+                    }}
+                    className="w-full h-11 px-3 rounded-lg border border-gray-300 bg-white text-sm"
+                  >
+                    <option value="">Select Group...</option>
+                    {groups
+                      .filter((g) => !formState.super_group_id || String(g.super_group_id) === formState.super_group_id)
+                      .map((g) => (
+                        <option key={g.id} value={g.id}>
+                          {g.name} ({g.super_group_name})
+                        </option>
+                      ))}
                   </select>
                 </div>
               </div>
@@ -1309,6 +1830,225 @@ export function StockView({ initialItemId, onClearInitialItem, onCreatePOForItem
             </form>
           </div>
         </div>
+      )}
+      {/* Edit Unit Cost / FIFO Layer Cost Modal */}
+      {showCostModal && detail && (
+        <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
+          <div className="bg-white rounded-xl border border-[#DDE3DC] w-full max-w-md p-6">
+            <div className="flex items-center justify-between">
+              <h3 className="text-base font-semibold text-gray-900">
+                {editCostLayer ? `Edit FIFO Layer Cost · ${editCostLayer.reference}` : `Edit Unit Cost · ${detail.item.plu}`}
+              </h3>
+              <button
+                type="button"
+                onClick={() => {
+                  setShowCostModal(false);
+                  setEditCostLayer(null);
+                }}
+                className="p-1 text-gray-400 hover:text-gray-700 cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <form onSubmit={handleCostSubmit} className="mt-4 space-y-4">
+              {editCostLayer && (
+                <div className="p-3 rounded-lg bg-[#F4F6F3] text-xs text-gray-700">
+                  Layer remaining qty: <span className="font-mono font-semibold">{formatQty(editCostLayer.qty_remaining)}</span> · Current cost:{' '}
+                  <span className="font-mono font-semibold">{formatRand(editCostLayer.unit_cost)}</span>
+                </div>
+              )}
+              <div>
+                <label className="block text-xs font-medium text-gray-700 mb-1">Unit Cost (R) *</label>
+                <input
+                  type="number"
+                  min="0"
+                  step="0.01"
+                  required
+                  value={newUnitCost}
+                  onChange={(e) => setNewUnitCost(e.target.value)}
+                  className="w-full h-11 px-3 rounded-lg border border-gray-300 font-mono text-sm"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-gray-700 mb-1">Reason / note</label>
+                <input
+                  type="text"
+                  value={costNote}
+                  onChange={(e) => setCostNote(e.target.value)}
+                  placeholder="e.g. Supplier cost correction"
+                  className="w-full h-11 px-3 rounded-lg border border-gray-300 text-sm"
+                />
+              </div>
+              <div className="flex gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowCostModal(false);
+                    setEditCostLayer(null);
+                  }}
+                  className="flex-1 min-h-[44px] rounded-lg border border-gray-300 text-sm font-medium text-gray-700 cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={saving}
+                  className="flex-1 min-h-[44px] rounded-lg bg-[#0F766E] hover:bg-[#0D615B] text-white text-sm font-medium cursor-pointer disabled:opacity-50"
+                >
+                  {saving ? 'Saving...' : 'Save cost'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Manage Super Groups & Groups Modal */}
+      {showCategoriesModal && (
+        <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4 overflow-y-auto">
+          <div className="bg-white rounded-xl border border-[#DDE3DC] w-full max-w-2xl p-6 my-8 space-y-5">
+            <div className="flex items-center justify-between">
+              <h3 className="text-base font-semibold text-gray-900">Super Groups &amp; Groups</h3>
+              <button
+                type="button"
+                onClick={() => setShowCategoriesModal(false)}
+                className="p-1 text-gray-400 hover:text-gray-700 cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              <form onSubmit={handleCreateSuperGroup} className="p-4 rounded-xl bg-[#F4F6F3] space-y-2.5">
+                <div className="text-xs font-semibold text-gray-800">Add Super Group</div>
+                <input
+                  type="text"
+                  required
+                  value={newSuperGroupName}
+                  onChange={(e) => setNewSuperGroupName(e.target.value)}
+                  placeholder="e.g. Suspension & Steering"
+                  className="w-full h-10 px-3 rounded-lg border border-gray-300 bg-white text-sm"
+                />
+                <button
+                  type="submit"
+                  disabled={saving}
+                  className="w-full min-h-[38px] rounded-lg bg-[#0F766E] hover:bg-[#0D615B] text-white text-xs font-medium cursor-pointer"
+                >
+                  Add Super Group
+                </button>
+              </form>
+
+              <form onSubmit={handleCreateGroup} className="p-4 rounded-xl bg-[#F4F6F3] space-y-2.5">
+                <div className="text-xs font-semibold text-gray-800">Add Group under Super Group</div>
+                <select
+                  required
+                  value={newGroupSuperGroupId}
+                  onChange={(e) => setNewGroupSuperGroupId(e.target.value)}
+                  className="w-full h-10 px-3 rounded-lg border border-gray-300 bg-white text-sm"
+                >
+                  <option value="">Select Super Group...</option>
+                  {superGroups.map((sg) => (
+                    <option key={sg.id} value={sg.id}>
+                      {sg.name}
+                    </option>
+                  ))}
+                </select>
+                <input
+                  type="text"
+                  required
+                  value={newGroupName}
+                  onChange={(e) => setNewGroupName(e.target.value)}
+                  placeholder="e.g. Front Suspension"
+                  className="w-full h-10 px-3 rounded-lg border border-gray-300 bg-white text-sm"
+                />
+                <button
+                  type="submit"
+                  disabled={saving}
+                  className="w-full min-h-[38px] rounded-lg bg-[#0F766E] hover:bg-[#0D615B] text-white text-xs font-medium cursor-pointer"
+                >
+                  Add Group
+                </button>
+              </form>
+            </div>
+
+            <div className="max-h-72 overflow-y-auto border border-gray-200 rounded-xl divide-y divide-gray-100">
+              {superGroups.map((sg) => {
+                const sgGroups = groups.filter((g) => g.super_group_id === sg.id);
+                return (
+                  <div key={sg.id} className="p-3.5 space-y-2">
+                    <div className="flex items-center justify-between">
+                      <div>
+                        <span className="text-sm font-semibold text-gray-900">{sg.name}</span>
+                        <span className="ml-2 text-xs text-gray-400">({sg.item_count ?? 0} items)</span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setDeleteTarget({
+                            title: 'Delete Super Group',
+                            targetName: sg.name,
+                            endpoint: `/super-groups/${sg.id}`,
+                            warningText: 'Deletes this Super Group and its Groups. Linked items become uncategorized.',
+                            onSuccess: async () => {
+                              setDeleteTarget(null);
+                              await Promise.all([loadCategories(), loadItems(true)]);
+                            },
+                          })
+                        }
+                        className="text-xs text-red-600 hover:underline inline-flex items-center gap-1 cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        <span>Delete</span>
+                      </button>
+                    </div>
+                    {sgGroups.length > 0 && (
+                      <div className="flex flex-wrap gap-1.5 pl-2">
+                        {sgGroups.map((g) => (
+                          <span
+                            key={g.id}
+                            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-gray-100 text-xs text-gray-700"
+                          >
+                            <span>{g.name}</span>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setDeleteTarget({
+                                  title: 'Delete Group',
+                                  targetName: `${sg.name} → ${g.name}`,
+                                  endpoint: `/groups/${g.id}`,
+                                  warningText: 'Deletes this Group. Linked items keep their stock history.',
+                                  onSuccess: async () => {
+                                    setDeleteTarget(null);
+                                    await Promise.all([loadCategories(), loadItems(true)]);
+                                  },
+                                })
+                              }
+                              className="text-gray-400 hover:text-red-600 cursor-pointer"
+                              title="Delete group"
+                            >
+                              <X className="w-3 h-3" />
+                            </button>
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {deleteTarget && (
+        <DeleteConfirmModal
+          title={deleteTarget.title}
+          targetName={deleteTarget.targetName}
+          warningText={deleteTarget.warningText}
+          endpoint={deleteTarget.endpoint}
+          onClose={() => setDeleteTarget(null)}
+          onDeleted={deleteTarget.onSuccess}
+        />
       )}
     </div>
   );

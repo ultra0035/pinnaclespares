@@ -1299,3 +1299,215 @@ export async function simulateItemAvgCost(
   };
 }
 
+// =============================================================================
+// FIFO Cost Layer Engine
+// =============================================================================
+
+export interface FifoAllocation {
+  stock_layer_id: number;
+  qty: number;
+  unit_cost: number;
+}
+
+/**
+ * Recomputes an item's `avg_cost` from its remaining open FIFO layers
+ * (SUM(qty_remaining * unit_cost) / SUM(qty_remaining)).
+ * When all layers are depleted (qty_remaining = 0), retains the last known cost.
+ */
+export async function recomputeItemFifoSummary(
+  db: QueryExecutor,
+  itemId: number,
+  explicitLastCost?: number | null
+): Promise<{ avg_cost: number | null; last_cost: number | null }> {
+  const openAgg = await queryOne<{ total_qty: number; total_val: number }>(
+    `SELECT COALESCE(SUM(qty_remaining), 0) AS total_qty,
+            COALESCE(SUM(qty_remaining * unit_cost), 0) AS total_val
+     FROM stock_layers
+     WHERE item_id = $1 AND qty_remaining > 0`,
+    [itemId],
+    db
+  );
+
+  const currentItem = await queryOne<{ avg_cost: number | null; last_cost: number | null }>(
+    'SELECT avg_cost, last_cost FROM items WHERE id = $1',
+    [itemId],
+    db
+  );
+
+  const openQty = Number(openAgg?.total_qty ?? 0);
+  const openVal = Number(openAgg?.total_val ?? 0);
+
+  let nextAvgCost: number | null = currentItem?.avg_cost ?? null;
+  if (openQty > 0) {
+    nextAvgCost = roundMoney(openVal / openQty);
+  }
+
+  let nextLastCost: number | null =
+    explicitLastCost !== undefined ? explicitLastCost : (currentItem?.last_cost ?? null);
+
+  if (nextLastCost === null) {
+    const latestLayer = await queryOne<{ unit_cost: number }>(
+      'SELECT unit_cost FROM stock_layers WHERE item_id = $1 ORDER BY received_at DESC, id DESC LIMIT 1',
+      [itemId],
+      db
+    );
+    if (latestLayer) {
+      nextLastCost = roundMoney(Number(latestLayer.unit_cost));
+    }
+  }
+
+  await db.query('UPDATE items SET avg_cost = $1, last_cost = $2 WHERE id = $3', [
+    nextAvgCost,
+    nextLastCost,
+    itemId,
+  ]);
+
+  return { avg_cost: nextAvgCost, last_cost: nextLastCost };
+}
+
+/**
+ * Creates a new FIFO cost layer (GRV receipt, opening stock, positive adjustment, or restocked refund).
+ */
+export async function createStockLayer(
+  db: QueryExecutor,
+  params: {
+    itemId: number;
+    sourceType: 'opening' | 'grv' | 'adjustment' | 'refund';
+    sourceId?: number | null;
+    reference: string;
+    qty: number;
+    unitCost: number;
+    receivedAt?: string;
+    userId?: number | null;
+    note?: string;
+  }
+): Promise<number> {
+  const qty = roundMoney(params.qty);
+  const unitCost = roundMoney(params.unitCost);
+  const inserted = await db.query<{ id: number }>(
+    `INSERT INTO stock_layers (item_id, source_type, source_id, reference, qty_initial, qty_remaining, unit_cost, received_at, updated_by, note)
+     VALUES ($1, $2, $3, $4, $5, $5, $6, $7, $8, $9)
+     RETURNING id`,
+    [
+      params.itemId,
+      params.sourceType,
+      params.sourceId ?? null,
+      params.reference,
+      qty,
+      unitCost,
+      params.receivedAt || new Date().toISOString(),
+      params.userId ?? null,
+      params.note || '',
+    ]
+  );
+
+  await recomputeItemFifoSummary(
+    db,
+    params.itemId,
+    params.sourceType === 'grv' ? unitCost : undefined
+  );
+  return Number(inserted.rows[0].id);
+}
+
+/**
+ * Consumes oldest open FIFO layers for a sale or negative stock movement.
+ * If requested qty exceeds open layers (oversell), remaining qty falls back to `fallbackCost`.
+ */
+export async function consumeFifoLayers(
+  db: QueryExecutor,
+  itemId: number,
+  qty: number,
+  fallbackCost: number | null
+): Promise<{
+  allocations: FifoAllocation[];
+  totalCost: number;
+  effectiveUnitCost: number | null;
+}> {
+  let remainingToConsume = roundMoney(qty);
+  const allocations: FifoAllocation[] = [];
+  let totalCost = 0;
+
+  const layers = (
+    await db.query<{ id: number; qty_remaining: number; unit_cost: number }>(
+      `SELECT id, qty_remaining, unit_cost
+       FROM stock_layers
+       WHERE item_id = $1 AND qty_remaining > 0
+       ORDER BY received_at ASC, id ASC
+       FOR UPDATE`,
+      [itemId]
+    )
+  ).rows;
+
+  for (const layer of layers) {
+    if (remainingToConsume <= 0) break;
+    const avail = roundMoney(Number(layer.qty_remaining));
+    if (avail <= 0) continue;
+
+    const take = roundMoney(Math.min(avail, remainingToConsume));
+    const layerCost = roundMoney(Number(layer.unit_cost));
+    const nextRemaining = roundMoney(avail - take);
+
+    await db.query('UPDATE stock_layers SET qty_remaining = $1 WHERE id = $2', [
+      nextRemaining,
+      layer.id,
+    ]);
+
+    allocations.push({
+      stock_layer_id: layer.id,
+      qty: take,
+      unit_cost: layerCost,
+    });
+    totalCost += take * layerCost;
+    remainingToConsume = roundMoney(remainingToConsume - take);
+  }
+
+  // Handle oversold qty if stock went negative
+  if (remainingToConsume > 0 && fallbackCost !== null) {
+    totalCost += remainingToConsume * fallbackCost;
+  }
+
+  const effectiveUnitCost =
+    qty > 0 && (allocations.length > 0 || fallbackCost !== null)
+      ? roundMoney(totalCost / qty)
+      : fallbackCost;
+
+  await recomputeItemFifoSummary(db, itemId);
+
+  return {
+    allocations,
+    totalCost: roundMoney(totalCost),
+    effectiveUnitCost,
+  };
+}
+
+/**
+ * Restores FIFO layer quantities when a completed sale is voided or deleted.
+ */
+export async function restoreFifoAllocationsForSale(
+  db: QueryExecutor,
+  saleId: number
+): Promise<void> {
+  const rows = (
+    await db.query<{ stock_layer_id: number; item_id: number; qty: number }>(
+      `SELECT a.stock_layer_id, sl.item_id, a.qty
+       FROM sale_line_layer_allocations a
+       JOIN sale_lines sl ON sl.id = a.sale_line_id
+       WHERE sl.sale_id = $1`,
+      [saleId]
+    )
+  ).rows;
+
+  const affectedItems = new Set<number>();
+  for (const r of rows) {
+    await db.query(
+      'UPDATE stock_layers SET qty_remaining = qty_remaining + $1 WHERE id = $2',
+      [roundMoney(Number(r.qty)), r.stock_layer_id]
+    );
+    affectedItems.add(Number(r.item_id));
+  }
+
+  for (const itemId of affectedItems) {
+    await recomputeItemFifoSummary(db, itemId);
+  }
+}
+

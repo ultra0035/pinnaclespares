@@ -128,7 +128,7 @@ export function getPgTriggerError(err: unknown): string | null {
 
 export async function nextDocNumber(
   executor: QueryExecutor,
-  prefix: 'QUOTE' | 'PO' | 'GRV' | 'INV'
+  prefix: 'QUOTE' | 'PO' | 'GRV' | 'INV' | 'CRN'
 ): Promise<string> {
   const res = await executor.query<{ last_number: number }>(
     `INSERT INTO doc_counters (prefix, last_number)
@@ -139,8 +139,8 @@ export async function nextDocNumber(
     [prefix]
   );
   const next = Number(res.rows[0].last_number);
-  if (prefix === 'INV') {
-    return `INV${String(next).padStart(6, '0')}`;
+  if (prefix === 'INV' || prefix === 'CRN') {
+    return `${prefix}${String(next).padStart(6, '0')}`;
   }
   return `${prefix}${next}`;
 }

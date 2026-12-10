@@ -7,7 +7,6 @@ import {
   Users,
   Truck,
   ClipboardList,
-  Calculator,
   BarChart3,
   ShieldCheck,
   ShieldAlert,
@@ -25,7 +24,6 @@ import { StockView } from './components/StockView';
 import { CustomersView } from './components/CustomersView';
 import { SuppliersView } from './components/SuppliersView';
 import { PurchasingView } from './components/PurchasingView';
-import { CashUpView } from './components/CashUpView';
 import { ReportsView } from './components/ReportsView';
 import { UsersView } from './components/UsersView';
 import type { NavSection, StockItem, UserRole } from './types';
@@ -46,7 +44,6 @@ const NAV_ITEMS: NavItem[] = [
   { id: 'customers', label: 'Customers', path: '/customers', icon: Users, roles: ['cashier', 'manager', 'owner'] },
   { id: 'suppliers', label: 'Suppliers', path: '/suppliers', icon: Truck, roles: ['cashier', 'manager', 'owner'] },
   { id: 'purchasing', label: 'Purchasing', path: '/purchasing', icon: ClipboardList, roles: ['manager', 'owner'] },
-  { id: 'cashup', label: 'Cash-up', path: '/cashup', icon: Calculator, roles: ['manager', 'owner'] },
   { id: 'reports', label: 'Reports', path: '/reports', icon: BarChart3, roles: ['manager', 'owner'] },
   { id: 'users', label: 'Users', path: '/users', icon: ShieldCheck, roles: ['owner'] },
 ];
@@ -82,9 +79,6 @@ function resolveRouteFromPathname(rawPath: string): ResolvedRoute {
   }
   if (path === '/purchasing' || path === '/purchase-orders' || path === '/grvs') {
     return { section: 'purchasing', requiredRoles: ['manager', 'owner'], label: 'Purchasing' };
-  }
-  if (path === '/cashup' || path === '/cash-up') {
-    return { section: 'cashup', requiredRoles: ['manager', 'owner'], label: 'Cash-up' };
   }
   if (path === '/reports/margin' || path === '/reports/margin-by-item') {
     return { section: 'reports', requiredRoles: ['owner'], label: 'Margin Report' };
@@ -359,8 +353,6 @@ function WorkspaceShell() {
               onClearPrefill={() => setPoPrefillItem(null)}
             />
           )}
-
-          {currentSection === 'cashup' && hasRole('manager', 'owner') && <CashUpView />}
 
           {currentSection === 'reports' && hasRole('manager', 'owner') && <ReportsView />}
 

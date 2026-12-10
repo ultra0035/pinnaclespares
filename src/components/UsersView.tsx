@@ -1,18 +1,20 @@
 import React, { useState, useEffect, useCallback } from 'react';
-import { Plus, Edit3, X } from 'lucide-react';
+import { Plus, Edit3, X, Trash2 } from 'lucide-react';
 import { apiRequest } from '../lib/api';
 import { formatDate } from '../lib/format';
 import { useAuth } from '../context/AuthContext';
+import { DeleteConfirmModal } from './DeleteConfirmModal';
 import type { StaffUser, UserRole } from '../types';
 
 export function UsersView() {
-  const { isOwner } = useAuth();
+  const { isOwner, user: currentUser } = useAuth();
   const [users, setUsers] = useState<StaffUser[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [showModal, setShowModal] = useState(false);
   const [editing, setEditing] = useState<StaffUser | null>(null);
   const [saving, setSaving] = useState(false);
+  const [deleteTarget, setDeleteTarget] = useState<StaffUser | null>(null);
 
   const [form, setForm] = useState({
     name: '',
@@ -162,15 +164,27 @@ export function UsersView() {
                       </span>
                     </td>
                     <td className="py-3 px-4 text-xs text-gray-500">{formatDate(u.created_at)}</td>
-                    <td className="py-3 px-4 text-right">
-                      <button
-                        type="button"
-                        onClick={() => openEdit(u)}
-                        className="min-h-[36px] px-3 py-1.5 rounded-lg border border-gray-300 bg-white hover:bg-gray-50 text-xs font-medium text-gray-800 inline-flex items-center gap-1 cursor-pointer"
-                      >
-                        <Edit3 className="w-3.5 h-3.5" />
-                        <span>Edit</span>
-                      </button>
+                    <td className="py-3 px-4 text-right whitespace-nowrap">
+                      <div className="inline-flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => openEdit(u)}
+                          className="min-h-[36px] px-3 py-1.5 rounded-lg border border-gray-300 bg-white hover:bg-gray-50 text-xs font-medium text-gray-800 inline-flex items-center gap-1 cursor-pointer"
+                        >
+                          <Edit3 className="w-3.5 h-3.5" />
+                          <span>Edit</span>
+                        </button>
+                        {u.id !== currentUser?.id && (
+                          <button
+                            type="button"
+                            onClick={() => setDeleteTarget(u)}
+                            className="min-h-[36px] px-2.5 py-1.5 rounded-lg border border-red-200 bg-red-50 hover:bg-red-100 text-xs font-medium text-red-700 inline-flex items-center gap-1 cursor-pointer"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                            <span>Delete</span>
+                          </button>
+                        )}
+                      </div>
                     </td>
                   </tr>
                 ))
@@ -287,6 +301,19 @@ export function UsersView() {
             </form>
           </div>
         </div>
+      )}
+      {deleteTarget && (
+        <DeleteConfirmModal
+          title="Delete Staff User"
+          targetName={`${deleteTarget.name} (${deleteTarget.email})`}
+          warningText="Deletes this staff user. Historical sales and stock movements will be reassigned to your owner account."
+          endpoint={`/users/${deleteTarget.id}`}
+          onClose={() => setDeleteTarget(null)}
+          onDeleted={async () => {
+            setDeleteTarget(null);
+            await load();
+          }}
+        />
       )}
     </div>
   );

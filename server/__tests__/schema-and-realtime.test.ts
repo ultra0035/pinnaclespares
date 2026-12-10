@@ -19,18 +19,25 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SCHEMA_SQL = fs.readFileSync(path.resolve(__dirname, '../schema.sql'), 'utf8');
 const SCHEMA_WITHOUT_COMMENTS = SCHEMA_SQL.replace(/--.*$/gm, '');
 
-test('schema.sql defines all 17 tables, storage columns, unique lower indexes, and 19 triggers with no SQLite syntax or RLS', () => {
+test('schema.sql defines all 24 tables, storage columns, unique lower indexes, and 5 immutability triggers with no SQLite syntax or RLS', () => {
   const expectedTables = [
     'users',
     'customers',
     'suppliers',
+    'super_groups',
+    'groups',
     'items',
     'item_price_tiers',
     'price_history',
     'stock_movements',
+    'stock_layers',
     'sales',
     'sale_lines',
+    'sale_line_layer_allocations',
+    'sale_comments',
     'payments',
+    'refunds',
+    'refund_lines',
     'account_ledger',
     'purchase_orders',
     'po_lines',
@@ -53,9 +60,9 @@ test('schema.sql defines all 17 tables, storage columns, unique lower indexes, a
   assert.match(SCHEMA_WITHOUT_COMMENTS, /idx_suppliers_code_lower ON suppliers \(LOWER\(code\)\)/);
   assert.match(SCHEMA_WITHOUT_COMMENTS, /idx_items_plu_lower ON items \(LOWER\(plu\)\)/);
 
-  // All business-rule triggers exist
+  // Quote/invoice immutability triggers exist (delete-blocking triggers removed in V2 for password-gated hard delete)
   const triggerMatches = SCHEMA_WITHOUT_COMMENTS.match(/CREATE TRIGGER trg_/g) || [];
-  assert.equal(triggerMatches.length, 19, 'Expected all 19 PL/pgSQL business rule triggers');
+  assert.equal(triggerMatches.length, 5, 'Expected 5 PL/pgSQL quote/invoice immutability triggers');
 
   // Ensure no SQLiteisms or RLS leaked in
   assert.doesNotMatch(SCHEMA_WITHOUT_COMMENTS, /AUTOINCREMENT/i);

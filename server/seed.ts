@@ -28,6 +28,7 @@ export async function seedDatabase(): Promise<{ seeded: boolean }> {
       ['PO', 191042],
       ['GRV', 191020],
       ['INV', 0],
+      ['CRN', 0],
     ];
     for (const [prefix, lastNumber] of counters) {
       await client.query(
@@ -234,9 +235,16 @@ export async function seedDatabase(): Promise<{ seeded: boolean }> {
     ];
 
     for (const item of seedItems) {
+      const grpRes = await client.query<{ id: number; super_group_id: number }>(
+        'SELECT id, super_group_id FROM groups WHERE LOWER(name) = LOWER($1) LIMIT 1',
+        [item.group_name]
+      );
+      const groupId = grpRes.rows[0]?.id ?? null;
+      const superGroupId = grpRes.rows[0]?.super_group_id ?? null;
+
       const itemRes = await client.query<{ id: number }>(
-        `INSERT INTO items (plu, sku, barcode, description, alt_description, group_name, supplier_id, sell_price, promo_price, avg_cost, last_cost, reorder_level, obsolete, bulk_tiers_enabled, created_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NULL, $9, $10, $11, FALSE, FALSE, $12)
+        `INSERT INTO items (plu, sku, barcode, description, alt_description, group_name, super_group_id, group_id, supplier_id, sell_price, promo_price, avg_cost, last_cost, reorder_level, obsolete, bulk_tiers_enabled, created_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, NULL, $11, $12, $13, FALSE, FALSE, $14)
          RETURNING id`,
         [
           item.plu,
@@ -245,6 +253,8 @@ export async function seedDatabase(): Promise<{ seeded: boolean }> {
           item.description,
           item.alt_description,
           item.group_name,
+          superGroupId,
+          groupId,
           item.supplier_id,
           item.sell_price,
           item.avg_cost,
@@ -259,6 +269,13 @@ export async function seedDatabase(): Promise<{ seeded: boolean }> {
          VALUES ($1, 'stock_take', $2, $3, 'OPENING', 'Opening stock from Infomasters', $4, $5)`,
         [itemId, item.on_hand, item.avg_cost, managerId, now]
       );
+      if (item.on_hand > 0) {
+        await client.query(
+          `INSERT INTO stock_layers (item_id, source_type, reference, qty_initial, qty_remaining, unit_cost, received_at, updated_by, note)
+           VALUES ($1, 'opening', 'OPENING', $2, $2, $3, $4, $5, 'Opening stock FIFO layer')`,
+          [itemId, item.on_hand, item.avg_cost ?? 0, now, managerId]
+        );
+      }
     }
 
     await client.query('COMMIT');

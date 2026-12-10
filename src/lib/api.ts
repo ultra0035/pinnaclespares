@@ -81,3 +81,10 @@ export async function apiUpload<T>(path: string, file: File): Promise<T> {
   return data as T;
 }
 
+export async function apiDelete<T = { ok: boolean }>(path: string, deletePassword: string): Promise<T> {
+  return apiRequest<T>(path, {
+    method: 'DELETE',
+    body: { delete_password: deletePassword },
+  });
+}
+

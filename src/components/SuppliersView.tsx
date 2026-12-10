@@ -1,8 +1,9 @@
 import React, { useState, useEffect, useCallback } from 'react';
-import { Search, Plus, Edit3, X } from 'lucide-react';
+import { Search, Plus, Edit3, X, Trash2 } from 'lucide-react';
 import { apiRequest } from '../lib/api';
 import { formatDate, formatQty, formatRand } from '../lib/format';
 import { useAuth } from '../context/AuthContext';
+import { DeleteConfirmModal } from './DeleteConfirmModal';
 import type { StockItem, Supplier } from '../types';
 
 export function SuppliersView() {
@@ -11,6 +12,7 @@ export function SuppliersView() {
   const [q, setQ] = useState('');
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
+  const [deleteTarget, setDeleteTarget] = useState<Supplier | null>(null);
 
   const [selectedId, setSelectedId] = useState<number | null>(null);
   const [detail, setDetail] = useState<{
@@ -217,6 +219,16 @@ export function SuppliersView() {
                     <span>Edit</span>
                   </button>
                 )}
+                {isManagerOrOwner && (
+                  <button
+                    type="button"
+                    onClick={() => setDeleteTarget(detail.supplier)}
+                    className="min-h-[36px] px-3 rounded-lg border border-red-200 bg-red-50 hover:bg-red-100 text-xs font-medium text-red-700 inline-flex items-center gap-1 cursor-pointer"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    <span>Delete</span>
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => {
@@ -403,6 +415,21 @@ export function SuppliersView() {
             </form>
           </div>
         </div>
+      )}
+      {deleteTarget && (
+        <DeleteConfirmModal
+          title="Delete Supplier"
+          targetName={`${deleteTarget.code} · ${deleteTarget.name}`}
+          warningText="Permanently deletes this supplier and its POs/GRVs. Linked stock items remain in inventory."
+          endpoint={`/suppliers/${deleteTarget.id}`}
+          onClose={() => setDeleteTarget(null)}
+          onDeleted={async () => {
+            setDeleteTarget(null);
+            setSelectedId(null);
+            setDetail(null);
+            await loadSuppliers();
+          }}
+        />
       )}
     </div>
   );

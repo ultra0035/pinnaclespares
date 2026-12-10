@@ -16,6 +16,7 @@ import { formatDate, formatDateTime, formatQty, formatRand, roundMoney, todayISO
 import { useAuth } from '../context/AuthContext';
 import type { StockItem, Supplier } from '../types';
 import { AvgCostTestPanel } from './AvgCostTestPanel';
+import { DeleteConfirmModal } from './DeleteConfirmModal';
 import type { AvgCostTraceStep } from './AvgCostTestPanel';
 
 interface PORow {
@@ -118,6 +119,13 @@ export function PurchasingView({ prefillItem, onClearPrefill }: PurchasingViewPr
   const [suppliers, setSuppliers] = useState<Supplier[]>([]);
   const [items, setItems] = useState<StockItem[]>([]);
   const [loading, setLoading] = useState(true);
+  const [deleteTarget, setDeleteTarget] = useState<{
+    title: string;
+    targetName: string;
+    endpoint: string;
+    warningText?: string;
+    onSuccess: () => Promise<void> | void;
+  } | null>(null);
   const [error, setError] = useState('');
   const [success, setSuccess] = useState('');
   const [lastGrvSteps, setLastGrvSteps] = useState<GRVPostResponse | null>(null);
@@ -727,6 +735,28 @@ export function PurchasingView({ prefillItem, onClearPrefill }: PurchasingViewPr
                                 <span>{po.status === 'partial' ? 'Receive rest' : 'Receive goods'}</span>
                               </button>
                             )}
+                            {isManagerOrOwner && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setDeleteTarget({
+                                    title: 'Delete Purchase Order',
+                                    targetName: `${po.po_no} · ${po.supplier_name}`,
+                                    endpoint: `/purchase-orders/${po.id}`,
+                                    warningText: 'Deletes this purchase order. Linked GRVs remain intact.',
+                                    onSuccess: async () => {
+                                      setDeleteTarget(null);
+                                      if (poDetail?.purchase_order.id === po.id) setPoDetail(null);
+                                      await loadAll();
+                                    },
+                                  })
+                                }
+                                className="min-h-[38px] px-2.5 py-1.5 rounded-lg border border-red-200 bg-red-50 hover:bg-red-100 text-red-700 text-xs font-medium inline-flex items-center cursor-pointer"
+                                title="Delete PO"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            )}
                           </div>
                         </td>
                       </tr>
@@ -749,7 +779,7 @@ export function PurchasingView({ prefillItem, onClearPrefill }: PurchasingViewPr
                   <th className="py-3 px-4 font-medium">PO / Invoice</th>
                   <th className="py-3 px-4 font-medium">Received by</th>
                   <th className="py-3 px-4 font-medium text-right">Total cost</th>
-                  <th className="py-3 px-4 font-medium text-right">Lines</th>
+                  <th className="py-3 px-4 font-medium text-right">Actions</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-gray-100">
@@ -783,9 +813,35 @@ export function PurchasingView({ prefillItem, onClearPrefill }: PurchasingViewPr
                         {formatRand(g.total_cost)}
                       </td>
                       <td className="py-3 px-4 text-right whitespace-nowrap">
-                        <span className="text-xs font-medium text-[#0F766E] hover:underline">
-                          View ({g.line_count ?? 0})
-                        </span>
+                        <div className="inline-flex items-center gap-2">
+                          <span className="text-xs font-medium text-[#0F766E] hover:underline">
+                            View ({g.line_count ?? 0})
+                          </span>
+                          {isManagerOrOwner && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setDeleteTarget({
+                                  title: 'Delete GRV',
+                                  targetName: `${g.grv_no} · ${g.supplier_name}`,
+                                  endpoint: `/grvs/${g.id}`,
+                                  warningText:
+                                    'Deletes this GRV, reverses its stock movements and FIFO cost layers, and updates PO received quantities.',
+                                  onSuccess: async () => {
+                                    setDeleteTarget(null);
+                                    if (grvDetail?.grv.id === g.id) setGrvDetail(null);
+                                    await loadAll();
+                                  },
+                                });
+                              }}
+                              className="p-1.5 rounded-lg border border-red-200 bg-red-50 hover:bg-red-100 text-red-700 cursor-pointer"
+                              title="Delete GRV"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                        </div>
                       </td>
                     </tr>
                   ))
@@ -1560,6 +1616,16 @@ export function PurchasingView({ prefillItem, onClearPrefill }: PurchasingViewPr
             </form>
           </div>
         </div>
+      )}
+      {deleteTarget && (
+        <DeleteConfirmModal
+          title={deleteTarget.title}
+          targetName={deleteTarget.targetName}
+          warningText={deleteTarget.warningText}
+          endpoint={deleteTarget.endpoint}
+          onClose={() => setDeleteTarget(null)}
+          onDeleted={deleteTarget.onSuccess}
+        />
       )}
     </div>
   );

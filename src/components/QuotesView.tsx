@@ -1,11 +1,12 @@
 import React, { useState, useEffect, useCallback } from 'react';
-import { Search, Printer, ExternalLink, Ban, X, Plus } from 'lucide-react';
+import { Search, Printer, ExternalLink, Ban, X, Plus, MessageSquare, RotateCcw, Trash2 } from 'lucide-react';
 import { apiRequest } from '../lib/api';
-import { formatDateTime, formatRand } from '../lib/format';
+import { formatDateTime, formatQty, formatRand, roundMoney } from '../lib/format';
 import { useAuth } from '../context/AuthContext';
 import { useRealtimeSignal } from '../hooks/useNeonRealtime';
-import type { Customer, SaleDetail, SaleSummary } from '../types';
+import type { Customer, Refund, SaleDetail, SaleSummary } from '../types';
 import { ReceiptPrintModal } from './ReceiptPrintModal';
+import { DeleteConfirmModal } from './DeleteConfirmModal';
 
 interface QuotesViewProps {
   onOpenQuoteInPos: (saleId: number) => void;
@@ -26,9 +27,33 @@ export function QuotesView({ onOpenQuoteInPos, onNewQuote }: QuotesViewProps) {
   const [dateTo, setDateTo] = useState('');
 
   const [printSale, setPrintSale] = useState<SaleDetail | null>(null);
+  const [printRefund, setPrintRefund] = useState<Refund | null>(null);
   const [voidTarget, setVoidTarget] = useState<SaleSummary | null>(null);
   const [voidReason, setVoidReason] = useState('');
   const [voiding, setVoiding] = useState(false);
+
+  // Detail + Comments drawer
+  const [detailSale, setDetailSale] = useState<SaleDetail | null>(null);
+  const [commentBody, setCommentBody] = useState('');
+  const [postingComment, setPostingComment] = useState(false);
+
+  // Refund modal
+  const [refundSale, setRefundSale] = useState<SaleDetail | null>(null);
+  const [refundMethod, setRefundMethod] = useState<'cash' | 'card' | 'eft' | 'account'>('cash');
+  const [refundReason, setRefundReason] = useState('');
+  const [refundSelections, setRefundSelections] = useState<
+    Record<number, { selected: boolean; qty: string; restock: boolean }>
+  >({});
+  const [submittingRefund, setSubmittingRefund] = useState(false);
+
+  // Delete confirmation modal
+  const [deleteTarget, setDeleteTarget] = useState<{
+    title: string;
+    targetName: string;
+    endpoint: string;
+    warningText?: string;
+    onSuccess: () => Promise<void> | void;
+  } | null>(null);
 
   const loadSales = useCallback(async (silent = false) => {
     if (!silent) setLoading(true);
@@ -69,9 +94,109 @@ export function QuotesView({ onOpenQuoteInPos, onNewQuote }: QuotesViewProps) {
   const handlePrint = async (saleId: number) => {
     try {
       const res = await apiRequest<{ sale: SaleDetail }>(`/sales/${saleId}`);
+      setPrintRefund(null);
       setPrintSale(res.sale);
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Could not load document.');
+    }
+  };
+
+  const handleOpenDetail = async (saleId: number) => {
+    try {
+      const res = await apiRequest<{ sale: SaleDetail }>(`/sales/${saleId}`);
+      setDetailSale(res.sale);
+      setCommentBody('');
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Could not load document details.');
+    }
+  };
+
+  const handleOpenRefund = async (saleId: number) => {
+    try {
+      const res = await apiRequest<{ sale: SaleDetail }>(`/sales/${saleId}`);
+      const s = res.sale;
+      const init: Record<number, { selected: boolean; qty: string; restock: boolean }> = {};
+      for (const l of s.lines) {
+        if (l.id == null) continue;
+        const remaining = Math.max(0, roundMoney(l.qty - Number(l.refunded_qty ?? 0)));
+        init[l.id] = {
+          selected: false,
+          qty: remaining > 0 ? String(remaining) : '0',
+          restock: true,
+        };
+      }
+      setRefundSelections(init);
+      setRefundMethod(s.payments[0]?.method === 'account' ? 'account' : 'cash');
+      setRefundReason('');
+      setRefundSale(s);
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Could not load invoice for refund.');
+    }
+  };
+
+  const handleAddComment = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!detailSale || !commentBody.trim()) return;
+    setPostingComment(true);
+    setError('');
+    try {
+      await apiRequest(`/sales/${detailSale.id}/comments`, {
+        method: 'POST',
+        body: { body: commentBody.trim() },
+      });
+      setCommentBody('');
+      const refreshed = await apiRequest<{ sale: SaleDetail }>(`/sales/${detailSale.id}`);
+      setDetailSale(refreshed.sale);
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Could not add comment.');
+    } finally {
+      setPostingComment(false);
+    }
+  };
+
+  const handleSubmitRefund = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!refundSale) return;
+    const linesPayload = refundSale.lines
+      .filter((l) => l.id != null && refundSelections[l.id]?.selected)
+      .map((l) => ({
+        sale_line_id: l.id!,
+        qty: Number(refundSelections[l.id!]?.qty || 0),
+        restock: Boolean(refundSelections[l.id!]?.restock),
+        reason: refundReason.trim(),
+      }))
+      .filter((l) => l.qty > 0);
+
+    if (linesPayload.length === 0) {
+      setError('Select at least one item and positive quantity to refund.');
+      return;
+    }
+
+    setSubmittingRefund(true);
+    setError('');
+    try {
+      const res = await apiRequest<{ sale: SaleDetail; credit_note_no: string }>(`/sales/${refundSale.id}/refund`, {
+        method: 'POST',
+        body: {
+          reason: refundReason.trim(),
+          method: refundMethod,
+          lines: linesPayload,
+        },
+      });
+      setRefundSale(null);
+      await loadSales();
+      const createdRefund = res.sale.refunds?.find((r) => r.credit_note_no === res.credit_note_no) || null;
+      if (createdRefund) {
+        setPrintSale(res.sale);
+        setPrintRefund(createdRefund);
+      }
+      if (detailSale?.id === res.sale.id) {
+        setDetailSale(res.sale);
+      }
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Could not process refund.');
+    } finally {
+      setSubmittingRefund(false);
     }
   };
 
@@ -253,6 +378,14 @@ export function QuotesView({ onOpenQuoteInPos, onNewQuote }: QuotesViewProps) {
                     </td>
                     <td className="py-3 px-4 text-right whitespace-nowrap">
                       <div className="inline-flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => handleOpenDetail(s.id)}
+                          className="min-h-[36px] px-2.5 py-1.5 rounded-lg border border-gray-300 bg-white hover:bg-gray-50 text-gray-700 text-xs font-medium inline-flex items-center gap-1 cursor-pointer"
+                        >
+                          <MessageSquare className="w-3.5 h-3.5 text-[#0F766E]" />
+                          <span>Notes</span>
+                        </button>
                         {s.status === 'quote' && (
                           <button
                             type="button"
@@ -266,11 +399,21 @@ export function QuotesView({ onOpenQuoteInPos, onNewQuote }: QuotesViewProps) {
                         <button
                           type="button"
                           onClick={() => handlePrint(s.id)}
-                          className="min-h-[36px] px-3 py-1.5 rounded-lg border border-gray-300 bg-white hover:bg-gray-50 text-gray-700 text-xs font-medium inline-flex items-center gap-1 cursor-pointer"
+                          className="min-h-[36px] px-2.5 py-1.5 rounded-lg border border-gray-300 bg-white hover:bg-gray-50 text-gray-700 text-xs font-medium inline-flex items-center gap-1 cursor-pointer"
                         >
                           <Printer className="w-3.5 h-3.5" />
                           <span>Print</span>
                         </button>
+                        {s.status === 'completed' && (
+                          <button
+                            type="button"
+                            onClick={() => handleOpenRefund(s.id)}
+                            className="min-h-[36px] px-2.5 py-1.5 rounded-lg border border-amber-200 bg-amber-50 hover:bg-amber-100 text-amber-800 text-xs font-medium inline-flex items-center gap-1 cursor-pointer"
+                          >
+                            <RotateCcw className="w-3.5 h-3.5" />
+                            <span>Refund</span>
+                          </button>
+                        )}
                         {isManagerOrOwner && s.status !== 'void' && (
                           <button
                             type="button"
@@ -278,10 +421,33 @@ export function QuotesView({ onOpenQuoteInPos, onNewQuote }: QuotesViewProps) {
                               setVoidTarget(s);
                               setVoidReason('');
                             }}
-                            className="min-h-[36px] px-3 py-1.5 rounded-lg border border-red-200 bg-white hover:bg-red-50 text-red-700 text-xs font-medium inline-flex items-center gap-1 cursor-pointer"
+                            className="min-h-[36px] px-2.5 py-1.5 rounded-lg border border-red-200 bg-white hover:bg-red-50 text-red-700 text-xs font-medium inline-flex items-center gap-1 cursor-pointer"
                           >
                             <Ban className="w-3.5 h-3.5" />
                             <span>Void</span>
+                          </button>
+                        )}
+                        {isManagerOrOwner && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setDeleteTarget({
+                                title: 'Delete Document',
+                                targetName: `${s.invoice_no || s.doc_no} · ${s.customer_name}`,
+                                endpoint: `/sales/${s.id}`,
+                                warningText:
+                                  'Permanently deletes this quote/invoice, its lines, payments, comments, and linked refunds.',
+                                onSuccess: async () => {
+                                  setDeleteTarget(null);
+                                  if (detailSale?.id === s.id) setDetailSale(null);
+                                  await loadSales();
+                                },
+                              })
+                            }
+                            className="min-h-[36px] px-2 py-1.5 rounded-lg border border-red-200 bg-red-50 hover:bg-red-100 text-red-700 text-xs font-medium inline-flex items-center cursor-pointer"
+                            title="Delete permanently"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
                           </button>
                         )}
                       </div>
@@ -293,6 +459,314 @@ export function QuotesView({ onOpenQuoteInPos, onNewQuote }: QuotesViewProps) {
           </table>
         </div>
       </div>
+
+      {/* Document Detail & Comments Modal */}
+      {detailSale && (
+        <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4 overflow-y-auto">
+          <div className="bg-white rounded-xl border border-[#DDE3DC] w-full max-w-2xl p-6 my-8 space-y-5">
+            <div className="flex items-start justify-between gap-4">
+              <div>
+                <h3 className="text-lg font-bold text-gray-900">
+                  {detailSale.invoice_no || detailSale.doc_no} · {detailSale.customer_name}
+                </h3>
+                <p className="text-xs text-gray-500 mt-0.5">
+                  Status: <span className="capitalize font-medium text-gray-800">{detailSale.status}</span> · Total:{' '}
+                  <span className="font-mono font-semibold text-gray-900">{formatRand(detailSale.total)}</span>
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setDetailSale(null)}
+                className="p-1 text-gray-400 hover:text-gray-700 cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            {detailSale.notes && (
+              <div className="p-3 rounded-lg bg-[#F4F6F3] text-xs text-gray-700">
+                <span className="font-semibold text-gray-900">Document Note: </span>
+                {detailSale.notes}
+              </div>
+            )}
+
+            {/* Line Items Summary */}
+            <div className="border border-gray-200 rounded-lg overflow-hidden">
+              <table className="w-full text-xs">
+                <thead>
+                  <tr className="bg-gray-50 border-b border-gray-200 text-left text-gray-500">
+                    <th className="py-2 px-3 font-medium">Item</th>
+                    <th className="py-2 px-3 font-medium text-right">Qty</th>
+                    <th className="py-2 px-3 font-medium text-right">Refunded</th>
+                    <th className="py-2 px-3 font-medium text-right">Total</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-gray-100">
+                  {detailSale.lines.map((l) => (
+                    <tr key={l.id}>
+                      <td className="py-2 px-3 text-gray-900">
+                        <span className="font-mono text-[11px] text-gray-500 mr-1.5">{l.plu}</span>
+                        {l.description}
+                      </td>
+                      <td className="py-2 px-3 text-right font-mono tabular-nums">{formatQty(l.qty)}</td>
+                      <td className="py-2 px-3 text-right font-mono tabular-nums text-amber-700">
+                        {Number(l.refunded_qty ?? 0) > 0 ? formatQty(Number(l.refunded_qty)) : '—'}
+                      </td>
+                      <td className="py-2 px-3 text-right font-mono tabular-nums font-semibold">
+                        {formatRand(l.line_total)}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+
+            {/* Linked Refunds / Credit Notes */}
+            {(detailSale.refunds ?? []).length > 0 && (
+              <div className="space-y-2">
+                <div className="text-xs font-semibold text-gray-700">Credit Notes &amp; Refunds</div>
+                <div className="space-y-1.5">
+                  {(detailSale.refunds ?? []).map((r) => (
+                    <div
+                      key={r.id}
+                      className="p-2.5 rounded-lg border border-amber-200 bg-amber-50/50 flex items-center justify-between text-xs"
+                    >
+                      <div>
+                        <span className="font-mono font-semibold text-gray-900">{r.credit_note_no}</span>
+                        <span className="mx-1.5 text-gray-400">·</span>
+                        <span className="text-gray-700">{r.reason}</span>
+                        <span className="ml-2 text-gray-400 uppercase">({r.method})</span>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <span className="font-mono font-semibold text-red-700">-{formatRand(r.total)}</span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setPrintSale(detailSale);
+                            setPrintRefund(r);
+                          }}
+                          className="px-2 py-1 rounded border border-gray-300 bg-white hover:bg-gray-50 text-[11px] font-medium cursor-pointer"
+                        >
+                          Print CRN
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {/* Staff Comments / Notes */}
+            <div className="space-y-3">
+              <div className="text-xs font-semibold text-gray-700">
+                Notes &amp; Staff Comments ({detailSale.comments?.length ?? 0})
+              </div>
+              <div className="max-h-48 overflow-y-auto space-y-2">
+                {(detailSale.comments ?? []).length === 0 ? (
+                  <div className="text-xs text-gray-400">No comments yet.</div>
+                ) : (
+                  (detailSale.comments ?? []).map((c) => (
+                    <div key={c.id} className="p-3 rounded-lg bg-[#F4F6F3] flex items-start justify-between gap-2 text-xs">
+                      <div>
+                        <div className="font-medium text-gray-900">
+                          {c.author_name}{' '}
+                          <span className="font-normal text-gray-400 ml-1">{formatDateTime(c.created_at)}</span>
+                        </div>
+                        <p className="text-gray-700 mt-1 whitespace-pre-wrap">{c.body}</p>
+                      </div>
+                      {isManagerOrOwner && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setDeleteTarget({
+                              title: 'Delete Comment',
+                              targetName: `${c.author_name}'s comment`,
+                              endpoint: `/sales/${detailSale.id}/comments/${c.id}`,
+                              onSuccess: async () => {
+                                setDeleteTarget(null);
+                                const refreshed = await apiRequest<{ sale: SaleDetail }>(`/sales/${detailSale.id}`);
+                                setDetailSale(refreshed.sale);
+                              },
+                            })
+                          }
+                          className="text-gray-400 hover:text-red-600 cursor-pointer shrink-0"
+                          title="Delete comment"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                    </div>
+                  ))
+                )}
+              </div>
+              <form onSubmit={handleAddComment} className="flex gap-2">
+                <input
+                  type="text"
+                  value={commentBody}
+                  onChange={(e) => setCommentBody(e.target.value)}
+                  placeholder="Add a note or comment to this quote/invoice..."
+                  className="flex-1 h-10 px-3 rounded-lg border border-gray-300 text-sm"
+                />
+                <button
+                  type="submit"
+                  disabled={postingComment || !commentBody.trim()}
+                  className="min-h-[40px] px-4 rounded-lg bg-[#0F766E] hover:bg-[#0D615B] disabled:opacity-50 text-white text-xs font-medium cursor-pointer"
+                >
+                  {postingComment ? 'Saving...' : 'Add note'}
+                </button>
+              </form>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Refund / Credit Note Modal */}
+      {refundSale && (
+        <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4 overflow-y-auto">
+          <div className="bg-white rounded-xl border border-[#DDE3DC] w-full max-w-2xl p-6 my-8 space-y-4">
+            <div className="flex items-center justify-between">
+              <div>
+                <h3 className="text-base font-semibold text-gray-900">
+                  Process Refund · {refundSale.invoice_no || refundSale.doc_no}
+                </h3>
+                <p className="text-xs text-gray-500">{refundSale.customer_name}</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setRefundSale(null)}
+                className="p-1 text-gray-400 hover:text-gray-700 cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <form onSubmit={handleSubmitRefund} className="space-y-4">
+              <div className="border border-gray-200 rounded-lg overflow-hidden">
+                <table className="w-full text-xs">
+                  <thead>
+                    <tr className="bg-gray-50 border-b border-gray-200 text-left text-gray-500">
+                      <th className="py-2 px-3">Refund?</th>
+                      <th className="py-2 px-3">Item</th>
+                      <th className="py-2 px-3 text-right">Avail</th>
+                      <th className="py-2 px-3 text-right">Qty</th>
+                      <th className="py-2 px-3">Disposition</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-gray-100">
+                    {refundSale.lines.map((l) => {
+                      const lineId = l.id ?? 0;
+                      const remaining = Math.max(0, roundMoney(l.qty - Number(l.refunded_qty ?? 0)));
+                      const sel = refundSelections[lineId] || { selected: false, qty: '0', restock: true };
+                      return (
+                        <tr key={lineId} className={remaining <= 0 ? 'opacity-50' : ''}>
+                          <td className="py-2.5 px-3">
+                            <input
+                              type="checkbox"
+                              disabled={remaining <= 0}
+                              checked={sel.selected}
+                              onChange={(e) =>
+                                setRefundSelections((prev) => ({
+                                  ...prev,
+                                  [lineId]: { ...sel, selected: e.target.checked },
+                                }))
+                              }
+                              className="w-4 h-4 accent-[#0F766E]"
+                            />
+                          </td>
+                          <td className="py-2.5 px-3 text-gray-900">
+                            <div className="font-medium">{l.description}</div>
+                            <div className="text-[11px] text-gray-400 font-mono">
+                              {l.plu} · {formatRand(l.qty > 0 ? l.line_total / l.qty : l.unit_price)} ea
+                            </div>
+                          </td>
+                          <td className="py-2.5 px-3 text-right font-mono tabular-nums">{formatQty(remaining)}</td>
+                          <td className="py-2.5 px-3 text-right">
+                            <input
+                              type="number"
+                              min="0.01"
+                              max={remaining}
+                              step="any"
+                              disabled={!sel.selected || remaining <= 0}
+                              value={sel.qty}
+                              onChange={(e) =>
+                                setRefundSelections((prev) => ({
+                                  ...prev,
+                                  [lineId]: { ...sel, qty: e.target.value },
+                                }))
+                              }
+                              className="w-20 h-8 px-2 text-right font-mono rounded border border-gray-300 text-xs"
+                            />
+                          </td>
+                          <td className="py-2.5 px-3">
+                            <select
+                              disabled={!sel.selected}
+                              value={sel.restock ? 'restock' : 'faulty'}
+                              onChange={(e) =>
+                                setRefundSelections((prev) => ({
+                                  ...prev,
+                                  [lineId]: { ...sel, restock: e.target.value === 'restock' },
+                                }))
+                              }
+                              className="h-8 px-2 rounded border border-gray-300 bg-white text-xs"
+                            >
+                              <option value="restock">Restock to inventory</option>
+                              <option value="faulty">Faulty / Write-off (no restock)</option>
+                            </select>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-medium text-gray-700 mb-1">Refund Method *</label>
+                  <select
+                    value={refundMethod}
+                    onChange={(e) => setRefundMethod(e.target.value as 'cash' | 'card' | 'eft' | 'account')}
+                    className="w-full h-11 px-3 rounded-lg border border-gray-300 bg-white text-sm"
+                  >
+                    <option value="cash">Cash</option>
+                    <option value="card">Card</option>
+                    <option value="eft">EFT</option>
+                    <option value="account">Credit Customer Account</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-gray-700 mb-1">Reason for refund *</label>
+                  <input
+                    type="text"
+                    required
+                    value={refundReason}
+                    onChange={(e) => setRefundReason(e.target.value)}
+                    placeholder="e.g. Unit not working / customer returned"
+                    className="w-full h-11 px-3 rounded-lg border border-gray-300 text-sm"
+                  />
+                </div>
+              </div>
+
+              <div className="flex justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setRefundSale(null)}
+                  className="min-h-[44px] px-4 rounded-lg border border-gray-300 text-sm font-medium text-gray-700 cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={submittingRefund}
+                  className="min-h-[44px] px-5 rounded-lg bg-[#0F766E] hover:bg-[#0D615B] text-white text-sm font-medium cursor-pointer disabled:opacity-50"
+                >
+                  {submittingRefund ? 'Processing...' : 'Issue Credit Note'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
 
       {/* Void Modal */}
       {voidTarget && (
@@ -349,7 +823,27 @@ export function QuotesView({ onOpenQuoteInPos, onNewQuote }: QuotesViewProps) {
         </div>
       )}
 
-      {printSale && <ReceiptPrintModal sale={printSale} onClose={() => setPrintSale(null)} />}
+      {printSale && (
+        <ReceiptPrintModal
+          sale={printSale}
+          refund={printRefund}
+          onClose={() => {
+            setPrintSale(null);
+            setPrintRefund(null);
+          }}
+        />
+      )}
+
+      {deleteTarget && (
+        <DeleteConfirmModal
+          title={deleteTarget.title}
+          targetName={deleteTarget.targetName}
+          warningText={deleteTarget.warningText}
+          endpoint={deleteTarget.endpoint}
+          onClose={() => setDeleteTarget(null)}
+          onDeleted={deleteTarget.onSuccess}
+        />
+      )}
     </div>
   );
 }

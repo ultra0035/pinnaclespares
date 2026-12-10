@@ -82,3 +82,13 @@ export function canSeeCosts(role: UserRole): boolean {
 export function isManagerOrOwner(role: UserRole): boolean {
   return role === 'manager' || role === 'owner';
 }
+
+export function verifyDeletePassword(password: string | undefined | null): boolean {
+  const expected = process.env.DELETE_PASSWORD || 'tayla@123';
+  const provided = String(password || '');
+  if (!provided) return false;
+  const a = Buffer.from(provided, 'utf8');
+  const b = Buffer.from(expected, 'utf8');
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}

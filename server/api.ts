@@ -17,17 +17,22 @@ import {
   canSeeCosts,
   hashSecret,
   signSessionToken,
+  verifyDeletePassword,
   verifySecret,
   verifySessionToken,
 } from './auth.ts';
 import type { AuthUser, UserRole } from './auth.ts';
 import {
   calculateGpPct,
+  consumeFifoLayers,
+  createStockLayer,
   evaluateSaleLinesAndDiscounts,
   explainWeightedAvgCostStep,
   getCustomerBalance,
   getItemOnHand,
   getRuleErrorStatus,
+  recomputeItemFifoSummary,
+  restoreFifoAllocationsForSale,
   simulateItemAvgCost,
   traceItemAvgCostHistory,
   validateAccountPayment,
@@ -142,6 +147,19 @@ function requireRoles(...roles: UserRole[]): RequestHandler {
   };
 }
 
+function requireDeletePassword(): RequestHandler {
+  return (req, res, next) => {
+    const headerPw = req.headers['x-delete-password'];
+    const bodyPw = (req.body as { delete_password?: unknown } | undefined)?.delete_password;
+    const password = typeof headerPw === 'string' ? headerPw : typeof bodyPw === 'string' ? bodyPw : '';
+    if (!verifyDeletePassword(password)) {
+      res.status(403).json({ error: 'Invalid delete password. Record was not deleted.' });
+      return;
+    }
+    next();
+  };
+}
+
 function formatItemForRole(
   raw: Record<string, unknown>,
   role: UserRole,
@@ -160,7 +178,10 @@ function formatItemForRole(
     barcode: String(raw.barcode ?? ''),
     description: String(raw.description),
     alt_description: String(raw.alt_description ?? ''),
-    group_name: String(raw.group_name ?? ''),
+    super_group_id: raw.super_group_id ? Number(raw.super_group_id) : null,
+    super_group_name: raw.super_group_name ? String(raw.super_group_name) : '',
+    group_id: raw.group_id ? Number(raw.group_id) : null,
+    group_name: String(raw.resolved_group_name ?? raw.group_name ?? ''),
     supplier_id: raw.supplier_id ? Number(raw.supplier_id) : null,
     supplier_name: raw.supplier_name ? String(raw.supplier_name) : null,
     supplier_code: raw.supplier_code ? String(raw.supplier_code) : null,
@@ -268,6 +289,92 @@ async function getSaleDetail(saleId: number, role: UserRole) {
     )
   ).rows;
 
+  const commentsRows = (
+    await query<{ id: number; sale_id: number; user_id: number | null; author_name: string; comment: string; created_at: Date | string }>(
+      'SELECT id, sale_id, user_id, author_name, comment, created_at FROM sale_comments WHERE sale_id = $1 ORDER BY created_at DESC, id DESC',
+      [saleId]
+    )
+  ).rows;
+  const comments = commentsRows.map((c) => ({
+    id: Number(c.id),
+    sale_id: Number(c.sale_id),
+    user_id: c.user_id ? Number(c.user_id) : null,
+    author_id: c.user_id ? Number(c.user_id) : 0,
+    author_name: String(c.author_name),
+    comment: String(c.comment),
+    body: String(c.comment),
+    created_at: toIsoString(c.created_at),
+  }));
+
+  const refundRows = (
+    await query<Record<string, unknown>>(
+      `SELECT r.*, u.name AS processed_by_name
+       FROM refunds r
+       LEFT JOIN users u ON u.id = r.processed_by
+       WHERE r.sale_id = $1
+       ORDER BY r.created_at DESC, r.id DESC`,
+      [saleId]
+    )
+  ).rows;
+
+  const refundLineRows = (
+    await query<Record<string, unknown>>(
+      `SELECT rl.*, i.plu
+       FROM refund_lines rl
+       JOIN refunds r ON r.id = rl.refund_id
+       JOIN items i ON i.id = rl.item_id
+       WHERE r.sale_id = $1
+       ORDER BY rl.id ASC`,
+      [saleId]
+    )
+  ).rows;
+
+  const refundedBySaleLine = new Map<number, number>();
+  const refundLinesByRefund = new Map<number, Array<Record<string, unknown>>>();
+  for (const rl of refundLineRows) {
+    const slId = rl.sale_line_id ? Number(rl.sale_line_id) : null;
+    if (slId) {
+      refundedBySaleLine.set(slId, roundMoney((refundedBySaleLine.get(slId) || 0) + Number(rl.qty)));
+    }
+    const rId = Number(rl.refund_id);
+    const list = refundLinesByRefund.get(rId) || [];
+    list.push({
+      id: Number(rl.id),
+      sale_line_id: slId,
+      item_id: Number(rl.item_id),
+      plu: String(rl.plu),
+      description: String(rl.description),
+      qty: Number(rl.qty),
+      unit_price: Number(rl.unit_price),
+      line_total: Number(rl.line_total),
+      restock: Boolean(rl.restock),
+      condition_note: String(rl.condition_note ?? ''),
+      reason: String(rl.condition_note ?? ''),
+    });
+    refundLinesByRefund.set(rId, list);
+  }
+
+  const linesWithRefunds = lines.map((l) => ({
+    ...l,
+    refunded_qty: refundedBySaleLine.get(l.id) || 0,
+  }));
+
+  const refunds = refundRows.map((r) => ({
+    id: Number(r.id),
+    refund_no: String(r.refund_no),
+    credit_note_no: String(r.refund_no),
+    sale_id: Number(r.sale_id),
+    customer_id: Number(r.customer_id),
+    method: String(r.method),
+    total_amount: Number(r.total_amount),
+    total: Number(r.total_amount),
+    reason: String(r.reason ?? ''),
+    processed_by_name: r.processed_by_name ? String(r.processed_by_name) : 'System',
+    created_by_name: r.processed_by_name ? String(r.processed_by_name) : 'System',
+    created_at: toIsoString(r.created_at),
+    lines: refundLinesByRefund.get(Number(r.id)) || [],
+  }));
+
   const customerBalance = await getCustomerBalance(getPool(), Number(sale.customer_id));
 
   return {
@@ -303,8 +410,10 @@ async function getSaleDetail(saleId: number, role: UserRole) {
     created_at: toIsoString(sale.created_at),
     completed_at: toIsoStringOrNull(sale.completed_at),
     voided_at: toIsoStringOrNull(sale.voided_at),
-    lines,
+    lines: linesWithRefunds,
     payments,
+    comments,
+    refunds,
   };
 }
 
@@ -543,12 +652,156 @@ export function createApiRouter() {
     })
   );
 
+  // ---------------- SUPER GROUPS & GROUPS ----------------
+  router.get(
+    '/super-groups',
+    asyncHandler(async (_req, res) => {
+      const sgs = (
+        await query<{ id: number; name: string; created_at: Date | string }>(
+          'SELECT id, name, created_at FROM super_groups ORDER BY name ASC'
+        )
+      ).rows;
+      const grps = (
+        await query<{ id: number; super_group_id: number; name: string; created_at: Date | string }>(
+          'SELECT id, super_group_id, name, created_at FROM groups ORDER BY name ASC'
+        )
+      ).rows;
+      const bySg = new Map<number, Array<{ id: number; super_group_id: number; name: string }>>();
+      for (const g of grps) {
+        const list = bySg.get(Number(g.super_group_id)) || [];
+        list.push({ id: Number(g.id), super_group_id: Number(g.super_group_id), name: String(g.name) });
+        bySg.set(Number(g.super_group_id), list);
+      }
+      res.json({
+        super_groups: sgs.map((sg) => ({
+          id: Number(sg.id),
+          name: String(sg.name),
+          groups: bySg.get(Number(sg.id)) || [],
+        })),
+      });
+    })
+  );
+
+  router.get(
+    '/groups',
+    asyncHandler(async (_req, res) => {
+      const rows = (
+        await query<{
+          id: number;
+          super_group_id: number;
+          super_group_name: string;
+          name: string;
+          created_at: Date | string;
+        }>(
+          `SELECT g.id, g.super_group_id, sg.name AS super_group_name, g.name, g.created_at
+           FROM groups g
+           JOIN super_groups sg ON sg.id = g.super_group_id
+           ORDER BY sg.name ASC, g.name ASC`
+        )
+      ).rows;
+      res.json({
+        groups: rows.map((r) => ({
+          id: Number(r.id),
+          super_group_id: Number(r.super_group_id),
+          super_group_name: String(r.super_group_name),
+          name: String(r.name),
+          description: '',
+          created_at: toIsoString(r.created_at),
+        })),
+      });
+    })
+  );
+
+  router.post(
+    '/super-groups',
+    requireRoles('manager', 'owner'),
+    asyncHandler(async (req, res) => {
+      const name = String(req.body?.name || '').trim();
+      if (!name) {
+        res.status(400).json({ error: 'Super group name is required.' });
+        return;
+      }
+      try {
+        const row = await queryOne<{ id: number; name: string }>(
+          'INSERT INTO super_groups (name) VALUES ($1) RETURNING id, name',
+          [name]
+        );
+        res.status(201).json({ super_group: { id: Number(row!.id), name: String(row!.name), groups: [] } });
+      } catch (err: unknown) {
+        if (isUniqueViolation(err)) {
+          res.status(409).json({ error: `Super group "${name}" already exists.` });
+          return;
+        }
+        throw err;
+      }
+    })
+  );
+
+  router.post(
+    '/groups',
+    requireRoles('manager', 'owner'),
+    asyncHandler(async (req, res) => {
+      const superGroupId = Number(req.body?.super_group_id);
+      const name = String(req.body?.name || '').trim();
+      if (!superGroupId || !name) {
+        res.status(400).json({ error: 'Super group and group name are required.' });
+        return;
+      }
+      const sg = await queryOne('SELECT id FROM super_groups WHERE id = $1', [superGroupId]);
+      if (!sg) {
+        res.status(404).json({ error: 'Super group not found.' });
+        return;
+      }
+      try {
+        const row = await queryOne<{ id: number; super_group_id: number; name: string }>(
+          'INSERT INTO groups (super_group_id, name) VALUES ($1, $2) RETURNING id, super_group_id, name',
+          [superGroupId, name]
+        );
+        res.status(201).json({
+          group: { id: Number(row!.id), super_group_id: Number(row!.super_group_id), name: String(row!.name) },
+        });
+      } catch (err: unknown) {
+        if (isUniqueViolation(err)) {
+          res.status(409).json({ error: `Group "${name}" already exists in this super group.` });
+          return;
+        }
+        throw err;
+      }
+    })
+  );
+
+  router.delete(
+    '/super-groups/:id',
+    requireRoles('manager', 'owner'),
+    requireDeletePassword(),
+    asyncHandler(async (req, res) => {
+      const id = Number(req.params.id);
+      await query('UPDATE items SET super_group_id = NULL, group_id = NULL WHERE super_group_id = $1', [id]);
+      await query('DELETE FROM super_groups WHERE id = $1', [id]);
+      res.json({ ok: true });
+    })
+  );
+
+  router.delete(
+    '/groups/:id',
+    requireRoles('manager', 'owner'),
+    requireDeletePassword(),
+    asyncHandler(async (req, res) => {
+      const id = Number(req.params.id);
+      await query('UPDATE items SET group_id = NULL WHERE group_id = $1', [id]);
+      await query('DELETE FROM groups WHERE id = $1', [id]);
+      res.json({ ok: true });
+    })
+  );
+
   // ---------------- ITEMS & STOCK ----------------
   router.get(
     '/items',
     asyncHandler(async (req: AuthedRequest, res) => {
       const q = String(req.query.q || '').trim().toLowerCase();
       const filter = String(req.query.filter || 'all');
+      const superGroupId = req.query.super_group_id ? Number(req.query.super_group_id) : null;
+      const groupId = req.query.group_id ? Number(req.query.group_id) : null;
       const role = req.user!.role;
 
       const rows = (
@@ -556,9 +809,13 @@ export function createApiRouter() {
           `SELECT i.*,
                   sup.name AS supplier_name,
                   sup.code AS supplier_code,
+                  sg.name AS super_group_name,
+                  COALESCE(g.name, i.group_name) AS resolved_group_name,
                   COALESCE((SELECT SUM(sm.qty) FROM stock_movements sm WHERE sm.item_id = i.id), 0) AS on_hand
            FROM items i
            LEFT JOIN suppliers sup ON sup.id = i.supplier_id
+           LEFT JOIN super_groups sg ON sg.id = i.super_group_id
+           LEFT JOIN groups g ON g.id = i.group_id
            ORDER BY i.plu ASC`
         )
       ).rows;
@@ -583,9 +840,19 @@ export function createApiRouter() {
         if (filter === 'obsolete' && !obsolete) return false;
         if (filter === 'active' && obsolete) return false;
         if (filter === 'low_stock' && (obsolete || onHand > reorderLevel)) return false;
+        if (superGroupId && Number(r.super_group_id) !== superGroupId) return false;
+        if (groupId && Number(r.group_id) !== groupId) return false;
 
         if (q) {
-          const hay = [r.plu, r.sku, r.barcode, r.description, r.alt_description, r.group_name]
+          const hay = [
+            r.plu,
+            r.sku,
+            r.barcode,
+            r.description,
+            r.alt_description,
+            r.super_group_name,
+            r.resolved_group_name,
+          ]
             .map((v) => String(v || '').toLowerCase())
             .join(' ');
           if (!hay.includes(q)) return false;
@@ -613,9 +880,13 @@ export function createApiRouter() {
         `SELECT i.*,
                 sup.name AS supplier_name,
                 sup.code AS supplier_code,
+                sg.name AS super_group_name,
+                COALESCE(g.name, i.group_name) AS resolved_group_name,
                 COALESCE((SELECT SUM(sm.qty) FROM stock_movements sm WHERE sm.item_id = i.id), 0) AS on_hand
          FROM items i
          LEFT JOIN suppliers sup ON sup.id = i.supplier_id
+         LEFT JOIN super_groups sg ON sg.id = i.super_group_id
+         LEFT JOIN groups g ON g.id = i.group_id
          WHERE i.id = $1`,
         [id]
       );
@@ -685,9 +956,9 @@ export function createApiRouter() {
       if (canSeeCosts(role)) {
         const phRows = (
           await query<Record<string, unknown>>(
-            `SELECT ph.*, u.name AS changed_by_name
+            `SELECT ph.*, COALESCE(u.name, 'System') AS changed_by_name
              FROM price_history ph
-             JOIN users u ON u.id = ph.changed_by
+             LEFT JOIN users u ON u.id = ph.changed_by
              WHERE ph.item_id = $1
              ORDER BY ph.created_at DESC`,
             [id]
@@ -696,6 +967,30 @@ export function createApiRouter() {
         responsePayload.price_history = phRows.map((ph) => ({
           ...ph,
           created_at: toIsoString(ph.created_at),
+        }));
+
+        const layerRows = (
+          await query<Record<string, unknown>>(
+            `SELECT sl.*, COALESCE(u.name, 'System') AS updated_by_name
+             FROM stock_layers sl
+             LEFT JOIN users u ON u.id = sl.updated_by
+             WHERE sl.item_id = $1
+             ORDER BY sl.received_at ASC, sl.id ASC`,
+            [id]
+          )
+        ).rows;
+        responsePayload.fifo_layers = layerRows.map((l) => ({
+          id: Number(l.id),
+          item_id: Number(l.item_id),
+          source_type: String(l.source_type),
+          source_id: l.source_id ? Number(l.source_id) : null,
+          reference: String(l.reference ?? ''),
+          qty_initial: roundMoney(Number(l.qty_initial)),
+          qty_remaining: roundMoney(Number(l.qty_remaining)),
+          unit_cost: roundMoney(Number(l.unit_cost)),
+          received_at: toIsoString(l.received_at),
+          updated_by_name: String(l.updated_by_name ?? 'System'),
+          note: String(l.note ?? ''),
         }));
       }
 
@@ -739,14 +1034,31 @@ export function createApiRouter() {
           return;
         }
       }
+
+      let superGroupId = req.body?.super_group_id ? Number(req.body.super_group_id) : null;
+      const groupId = req.body?.group_id ? Number(req.body.group_id) : null;
+      let groupName = String(req.body?.group_name || '').trim();
+      if (groupId !== null) {
+        const grp = await queryOne<{ id: number; super_group_id: number; name: string }>(
+          'SELECT id, super_group_id, name FROM groups WHERE id = $1',
+          [groupId]
+        );
+        if (!grp) {
+          res.status(400).json({ error: 'Selected group could not be found.' });
+          return;
+        }
+        superGroupId = grp.super_group_id;
+        groupName = grp.name;
+      }
+
       const bulkTiersEnabled = Boolean(req.body?.bulk_tiers_enabled);
       const now = new Date().toISOString();
 
       try {
         const itemId = await withTransaction(async (client) => {
           const inserted = await client.query<{ id: number }>(
-            `INSERT INTO items (plu, sku, barcode, description, alt_description, group_name, supplier_id, sell_price, promo_price, avg_cost, last_cost, reorder_level, obsolete, bulk_tiers_enabled, created_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, FALSE, $13, $14)
+            `INSERT INTO items (plu, sku, barcode, description, alt_description, group_name, super_group_id, group_id, supplier_id, sell_price, promo_price, avg_cost, last_cost, reorder_level, obsolete, bulk_tiers_enabled, created_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, FALSE, $15, $16)
              RETURNING id`,
             [
               plu,
@@ -754,7 +1066,9 @@ export function createApiRouter() {
               String(req.body?.barcode || '').trim(),
               description,
               String(req.body?.alt_description || '').trim(),
-              String(req.body?.group_name || '').trim(),
+              groupName,
+              superGroupId,
+              groupId,
               supplierId,
               validated.sellPrice,
               validated.promoPrice,
@@ -782,6 +1096,16 @@ export function createApiRouter() {
                VALUES ($1, 'stock_take', $2, $3, 'OPENING', 'Initial opening count', $4, $5)`,
               [newId, validated.openingQty, validated.avgCost, req.user!.id, now]
             );
+            await createStockLayer(client, {
+              itemId: newId,
+              sourceType: 'opening',
+              reference: 'OPENING',
+              qty: validated.openingQty,
+              unitCost: validated.avgCost ?? 0,
+              receivedAt: now,
+              userId: req.user!.id,
+              note: 'Initial opening FIFO layer',
+            });
           }
           return newId;
         });
@@ -843,21 +1167,40 @@ export function createApiRouter() {
         }
       }
 
+      let superGroupId = req.body?.super_group_id ? Number(req.body.super_group_id) : null;
+      const groupId = req.body?.group_id ? Number(req.body.group_id) : null;
+      let groupName = String(req.body?.group_name || '').trim();
+      if (groupId !== null) {
+        const grp = await queryOne<{ id: number; super_group_id: number; name: string }>(
+          'SELECT id, super_group_id, name FROM groups WHERE id = $1',
+          [groupId]
+        );
+        if (!grp) {
+          res.status(400).json({ error: 'Selected group could not be found.' });
+          return;
+        }
+        superGroupId = grp.super_group_id;
+        groupName = grp.name;
+      }
+
       const now = new Date().toISOString();
       try {
         await withTransaction(async (client) => {
           await client.query(
             `UPDATE items
-             SET plu = $1, sku = $2, barcode = $3, description = $4, alt_description = $5, group_name = $6,
-                 supplier_id = $7, sell_price = $8, promo_price = $9, reorder_level = $10, obsolete = $11, bulk_tiers_enabled = $12
-             WHERE id = $13`,
+             SET plu = $1, sku = $2, barcode = $3, description = $4, alt_description = $5,
+                 group_name = $6, super_group_id = $7, group_id = $8,
+                 supplier_id = $9, sell_price = $10, promo_price = $11, reorder_level = $12, obsolete = $13, bulk_tiers_enabled = $14
+             WHERE id = $15`,
             [
               plu,
               String(req.body?.sku || '').trim(),
               String(req.body?.barcode || '').trim(),
               description,
               String(req.body?.alt_description || '').trim(),
-              String(req.body?.group_name || '').trim(),
+              groupName,
+              superGroupId,
+              groupId,
               supplierId,
               validated.sellPrice,
               validated.promoPrice,
@@ -904,6 +1247,254 @@ export function createApiRouter() {
         }
         res.status(500).json({ error: 'Could not update item.' });
       }
+    })
+  );
+
+  // Manager/Owner: set/change unit cost on item (updates open FIFO layers or creates baseline cost)
+  router.put(
+    '/items/:id/cost',
+    requireRoles('manager', 'owner'),
+    asyncHandler(async (req: AuthedRequest, res) => {
+      const id = Number(req.params.id);
+      const unitCost = roundMoney(Number(req.body?.unit_cost));
+      const note = String(req.body?.note || '').trim() || 'Manual unit cost update';
+      if (!Number.isFinite(unitCost) || unitCost < 0) {
+        res.status(400).json({ error: 'Unit cost must be zero or positive.' });
+        return;
+      }
+
+      const item = await queryOne<{ id: number; sell_price: number; promo_price: number | null; avg_cost: number | null }>(
+        'SELECT id, sell_price, promo_price, avg_cost FROM items WHERE id = $1',
+        [id]
+      );
+      if (!item) {
+        res.status(404).json({ error: 'Item not found.' });
+        return;
+      }
+
+      const now = new Date().toISOString();
+      const summary = await withTransaction(async (client) => {
+        const openLayers = (
+          await client.query<{ id: number }>('SELECT id FROM stock_layers WHERE item_id = $1 AND qty_remaining > 0', [id])
+        ).rows;
+        if (openLayers.length > 0) {
+          await client.query(
+            'UPDATE stock_layers SET unit_cost = $1, updated_by = $2, note = $3 WHERE item_id = $4 AND qty_remaining > 0',
+            [unitCost, req.user!.id, note, id]
+          );
+        }
+        const recomputed = await recomputeItemFifoSummary(client, id, unitCost);
+        await client.query(
+          `INSERT INTO price_history (item_id, old_sell_price, new_sell_price, old_promo_price, new_promo_price, changed_by, note, created_at)
+           VALUES ($1, $2, $2, $3, $3, $4, $5, $6)`,
+          [
+            id,
+            item.sell_price,
+            item.promo_price,
+            req.user!.id,
+            `Unit cost changed from ${item.avg_cost !== null ? `R${Number(item.avg_cost).toFixed(2)}` : 'unset'} to R${unitCost.toFixed(2)}: ${note}`,
+            now,
+          ]
+        );
+        return recomputed;
+      });
+
+      res.json({ ok: true, ...summary });
+    })
+  );
+
+  // Manager/Owner: edit unit cost of a specific FIFO layer
+  router.put(
+    '/stock-layers/:id/cost',
+    requireRoles('manager', 'owner'),
+    asyncHandler(async (req: AuthedRequest, res) => {
+      const layerId = Number(req.params.id);
+      const unitCost = roundMoney(Number(req.body?.unit_cost));
+      const note = String(req.body?.note || '').trim();
+      if (!Number.isFinite(unitCost) || unitCost < 0) {
+        res.status(400).json({ error: 'Unit cost must be zero or positive.' });
+        return;
+      }
+
+      const layer = await queryOne<{ id: number; item_id: number; reference: string; unit_cost: number }>(
+        'SELECT id, item_id, reference, unit_cost FROM stock_layers WHERE id = $1',
+        [layerId]
+      );
+      if (!layer) {
+        res.status(404).json({ error: 'FIFO layer not found.' });
+        return;
+      }
+
+      const item = await queryOne<{ sell_price: number; promo_price: number | null }>(
+        'SELECT sell_price, promo_price FROM items WHERE id = $1',
+        [layer.item_id]
+      );
+
+      const now = new Date().toISOString();
+      const summary = await withTransaction(async (client) => {
+        await client.query(
+          'UPDATE stock_layers SET unit_cost = $1, updated_by = $2, note = COALESCE(NULLIF($3, \'\'), note) WHERE id = $4',
+          [unitCost, req.user!.id, note, layerId]
+        );
+        const recomputed = await recomputeItemFifoSummary(client, layer.item_id);
+        if (item) {
+          await client.query(
+            `INSERT INTO price_history (item_id, old_sell_price, new_sell_price, old_promo_price, new_promo_price, changed_by, note, created_at)
+             VALUES ($1, $2, $2, $3, $3, $4, $5, $6)`,
+            [
+              layer.item_id,
+              item.sell_price,
+              item.promo_price,
+              req.user!.id,
+              `FIFO layer ${layer.reference || `#${layer.id}`} cost edited R${Number(layer.unit_cost).toFixed(2)} → R${unitCost.toFixed(2)}${note ? `: ${note}` : ''}`,
+              now,
+            ]
+          );
+        }
+        return recomputed;
+      });
+
+      res.json({ ok: true, ...summary });
+    })
+  );
+
+  // Item 360° Document & History (POs, GRVs, Quotes, Invoices, Refunds, FIFO Layers)
+  router.get(
+    '/items/:id/history',
+    asyncHandler(async (req: AuthedRequest, res) => {
+      const id = Number(req.params.id);
+      const role = req.user!.role;
+      const showCosts = canSeeCosts(role);
+
+      const item = await queryOne('SELECT id FROM items WHERE id = $1', [id]);
+      if (!item) {
+        res.status(404).json({ error: 'Item not found.' });
+        return;
+      }
+
+      const [quotesRes, invoicesRes, refundsRes, posRes, grvsRes, layersRes] = await Promise.all([
+        query<Record<string, unknown>>(
+          `SELECT s.id, s.doc_no, s.status, s.created_at, c.name AS customer_name, c.account_no AS customer_account_no,
+                  sl.qty, sl.unit_price, sl.line_total
+           FROM sale_lines sl
+           JOIN sales s ON s.id = sl.sale_id
+           JOIN customers c ON c.id = s.customer_id
+           WHERE sl.item_id = $1 AND s.status = 'quote'
+           ORDER BY s.created_at DESC, s.id DESC`,
+          [id]
+        ),
+        query<Record<string, unknown>>(
+          `SELECT s.id, s.doc_no, s.invoice_no, s.status, s.created_at, s.completed_at, s.voided_at,
+                  c.name AS customer_name, c.account_no AS customer_account_no,
+                  sl.qty, sl.unit_price, sl.line_total, sl.unit_cost
+           FROM sale_lines sl
+           JOIN sales s ON s.id = sl.sale_id
+           JOIN customers c ON c.id = s.customer_id
+           WHERE sl.item_id = $1 AND s.status IN ('completed', 'void')
+           ORDER BY COALESCE(s.completed_at, s.created_at) DESC, s.id DESC`,
+          [id]
+        ),
+        query<Record<string, unknown>>(
+          `SELECT r.id, r.refund_no, r.method, r.reason, r.created_at, s.invoice_no, s.doc_no,
+                  c.name AS customer_name, rl.qty, rl.unit_price, rl.line_total, rl.restock, rl.condition_note
+           FROM refund_lines rl
+           JOIN refunds r ON r.id = rl.refund_id
+           JOIN sales s ON s.id = r.sale_id
+           JOIN customers c ON c.id = r.customer_id
+           WHERE rl.item_id = $1
+           ORDER BY r.created_at DESC, r.id DESC`,
+          [id]
+        ),
+        showCosts
+          ? query<Record<string, unknown>>(
+              `SELECT po.id, po.po_no, po.status, po.order_date, po.created_at,
+                      sup.name AS supplier_name, pl.qty, pl.received_qty, pl.unit_cost
+               FROM po_lines pl
+               JOIN purchase_orders po ON po.id = pl.po_id
+               JOIN suppliers sup ON sup.id = po.supplier_id
+               WHERE pl.item_id = $1
+               ORDER BY po.created_at DESC, po.id DESC`,
+              [id]
+            )
+          : Promise.resolve({ rows: [] as Array<Record<string, unknown>> }),
+        showCosts
+          ? query<Record<string, unknown>>(
+              `SELECT g.id, g.grv_no, g.supplier_invoice_no, g.received_at,
+                      sup.name AS supplier_name, po.po_no, gl.qty, gl.unit_cost
+               FROM grv_lines gl
+               JOIN grvs g ON g.id = gl.grv_id
+               JOIN suppliers sup ON sup.id = g.supplier_id
+               LEFT JOIN purchase_orders po ON po.id = g.purchase_order_id
+               WHERE gl.item_id = $1
+               ORDER BY g.received_at DESC, g.id DESC`,
+              [id]
+            )
+          : Promise.resolve({ rows: [] as Array<Record<string, unknown>> }),
+        showCosts
+          ? query<Record<string, unknown>>(
+              `SELECT id, item_id, source_type, source_id, reference, qty_initial, qty_remaining, unit_cost, received_at, note
+               FROM stock_layers
+               WHERE item_id = $1
+               ORDER BY received_at ASC, id ASC`,
+              [id]
+            )
+          : Promise.resolve({ rows: [] as Array<Record<string, unknown>> }),
+      ]);
+
+      const quotes = quotesRes.rows.map((q) => ({
+        ...q,
+        sale_id: Number(q.id),
+        invoice_no: null,
+        completed_at: null,
+        created_at: toIsoString(q.created_at),
+      }));
+      const invoices = invoicesRes.rows.map((inv) => {
+        const base = {
+          id: Number(inv.id),
+          sale_id: Number(inv.id),
+          doc_no: String(inv.doc_no),
+          invoice_no: inv.invoice_no ? String(inv.invoice_no) : null,
+          status: String(inv.status),
+          customer_name: String(inv.customer_name),
+          customer_account_no: String(inv.customer_account_no),
+          qty: Number(inv.qty),
+          unit_price: Number(inv.unit_price),
+          line_total: Number(inv.line_total),
+          created_at: toIsoString(inv.created_at),
+          completed_at: toIsoStringOrNull(inv.completed_at),
+          voided_at: toIsoStringOrNull(inv.voided_at),
+        };
+        return showCosts
+          ? { ...base, unit_cost: inv.unit_cost === null ? null : Number(inv.unit_cost) }
+          : base;
+      });
+
+      res.json({
+        fifo_layers: layersRes.rows.map((l) => ({
+          id: Number(l.id),
+          item_id: Number(l.item_id),
+          source_type: String(l.source_type),
+          source_id: l.source_id ? Number(l.source_id) : null,
+          reference: String(l.reference ?? ''),
+          qty_initial: Number(l.qty_initial),
+          qty_remaining: Number(l.qty_remaining),
+          unit_cost: Number(l.unit_cost),
+          received_at: toIsoString(l.received_at),
+          note: String(l.note ?? ''),
+        })),
+        quotes,
+        invoices,
+        sales: [...invoices, ...quotes],
+        refunds: refundsRes.rows.map((rf) => ({
+          ...rf,
+          refund_id: Number(rf.id),
+          credit_note_no: String(rf.refund_no),
+          restock: Boolean(rf.restock),
+          created_at: toIsoString(rf.created_at),
+        })),
+        purchase_orders: posRes.rows.map((p) => ({ ...p, created_at: toIsoString(p.created_at) })),
+        grvs: grvsRes.rows.map((g) => ({ ...g, received_at: toIsoString(g.received_at) })),
+      });
     })
   );
 
@@ -1048,8 +1639,8 @@ export function createApiRouter() {
     requireRoles('manager', 'owner'),
     asyncHandler(async (req: AuthedRequest, res) => {
       const id = Number(req.params.id);
-      const item = await queryOne<{ id: number; avg_cost: number | null }>(
-        'SELECT id, avg_cost FROM items WHERE id = $1',
+      const item = await queryOne<{ id: number; avg_cost: number | null; last_cost: number | null }>(
+        'SELECT id, avg_cost, last_cost FROM items WHERE id = $1',
         [id]
       );
       if (!item) {
@@ -1068,38 +1659,71 @@ export function createApiRouter() {
         return;
       }
 
-      const currentOnHand = await getItemOnHand(getPool(), id);
-      let delta = 0;
-      let type: 'adjustment' | 'stock_take' = 'adjustment';
-      let reference = 'ADJ';
-
-      if (mode === 'stock_take') {
-        const counted = Number(req.body?.counted_qty);
-        if (!Number.isFinite(counted) || counted < 0) {
-          res.status(400).json({ error: 'Counted quantity must be zero or positive.' });
-          return;
-        }
-        delta = roundMoney(counted - currentOnHand);
-        type = 'stock_take';
-        reference = `ST-${getLocalDateString()}`;
-      } else {
-        delta = roundMoney(Number(req.body?.qty_change));
-        if (!Number.isFinite(delta) || delta === 0) {
-          res.status(400).json({ error: 'Adjustment quantity must be a non-zero number.' });
-          return;
-        }
-        type = 'adjustment';
-        reference = `ADJ-${getLocalDateString()}`;
+      const overrideCostRaw = req.body?.unit_cost;
+      const overrideCost =
+        overrideCostRaw !== undefined && overrideCostRaw !== null && overrideCostRaw !== ''
+          ? Number(overrideCostRaw)
+          : null;
+      if (overrideCost !== null && (!Number.isFinite(overrideCost) || overrideCost < 0)) {
+        res.status(400).json({ error: 'Unit cost must be a valid non-negative number.' });
+        return;
       }
 
       const now = new Date().toISOString();
-      await query(
-        `INSERT INTO stock_movements (item_id, type, qty, unit_cost, reference, note, created_by, created_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
-        [id, type, delta, item.avg_cost, reference, note, req.user!.id, now]
-      );
+      const result = await withTransaction(async (client) => {
+        const currentOnHand = await getItemOnHand(client, id);
+        let delta = 0;
+        let type: 'adjustment' | 'stock_take' = 'adjustment';
+        let reference = 'ADJ';
 
-      res.json({ ok: true, on_hand: await getItemOnHand(getPool(), id), delta });
+        if (mode === 'stock_take') {
+          const counted = Number(req.body?.counted_qty);
+          if (!Number.isFinite(counted) || counted < 0) {
+            throw Object.assign(new Error('Counted quantity must be zero or positive.'), { status: 400 });
+          }
+          delta = roundMoney(counted - currentOnHand);
+          type = 'stock_take';
+          reference = `ST-${getLocalDateString()}`;
+        } else {
+          delta = roundMoney(Number(req.body?.qty_change));
+          if (!Number.isFinite(delta) || delta === 0) {
+            throw Object.assign(new Error('Adjustment quantity must be a non-zero number.'), { status: 400 });
+          }
+          type = 'adjustment';
+          reference = `ADJ-${getLocalDateString()}`;
+        }
+
+        let movementCost: number | null = item.avg_cost;
+        if (delta > 0) {
+          const layerCost = overrideCost !== null ? roundMoney(overrideCost) : (item.last_cost ?? item.avg_cost ?? 0);
+          movementCost = layerCost;
+          await createStockLayer(client, {
+            itemId: id,
+            sourceType: 'adjustment',
+            reference,
+            qty: delta,
+            unitCost: layerCost,
+            receivedAt: now,
+            userId: req.user!.id,
+            note,
+          });
+        } else if (delta < 0) {
+          const fifo = await consumeFifoLayers(client, id, Math.abs(delta), item.avg_cost);
+          movementCost = fifo.effectiveUnitCost ?? item.avg_cost;
+        }
+
+        await client.query(
+          `INSERT INTO stock_movements (item_id, type, qty, unit_cost, reference, note, created_by, created_at)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+          [id, type, delta, movementCost, reference, note, req.user!.id, now]
+        );
+
+        await recomputeItemFifoSummary(client, id);
+        const onHand = await getItemOnHand(client, id);
+        return { ok: true, on_hand: onHand, delta };
+      });
+
+      res.json(result);
     })
   );
 
@@ -1125,19 +1749,41 @@ export function createApiRouter() {
         for (const entry of entries) {
           const current = await getItemOnHand(client, entry.item_id);
           const delta = roundMoney(entry.counted_qty - current);
+          let movementCost: number | null = entry.avg_cost;
+
+          if (delta > 0) {
+            const layerCost = entry.avg_cost ?? 0;
+            movementCost = layerCost;
+            await createStockLayer(client, {
+              itemId: entry.item_id,
+              sourceType: 'adjustment',
+              reference: ref,
+              qty: delta,
+              unitCost: layerCost,
+              receivedAt: now,
+              userId: req.user!.id,
+              note: `${note} (counted ${entry.counted_qty}, system ${current})`,
+            });
+          } else if (delta < 0) {
+            const fifo = await consumeFifoLayers(client, entry.item_id, Math.abs(delta), entry.avg_cost);
+            movementCost = fifo.effectiveUnitCost ?? entry.avg_cost;
+          }
+
           await client.query(
             `INSERT INTO stock_movements (item_id, type, qty, unit_cost, reference, note, created_by, created_at)
              VALUES ($1, 'stock_take', $2, $3, $4, $5, $6, $7)`,
             [
               entry.item_id,
               delta,
-              entry.avg_cost,
+              movementCost,
               ref,
               `${note} (counted ${entry.counted_qty}, system ${current})`,
               req.user!.id,
               now,
             ]
           );
+
+          await recomputeItemFifoSummary(client, entry.item_id);
           posted++;
         }
       });
@@ -1965,10 +2611,16 @@ export function createApiRouter() {
             await client.query('DELETE FROM payments WHERE sale_id = $1', [saleId]);
           }
 
+          const lineEffectiveCosts = new Map<number, number | null>();
           for (const l of evaluated.computedLines) {
-            await client.query(
+            const fifo = await consumeFifoLayers(client, l.item_id, l.qty, l.unit_cost);
+            const effectiveUnitCost = fifo.effectiveUnitCost ?? l.unit_cost;
+            lineEffectiveCosts.set(l.item_id, effectiveUnitCost);
+
+            const insertedLine = await client.query<{ id: number }>(
               `INSERT INTO sale_lines (sale_id, item_id, description, qty, base_unit_price, unit_price, customer_discount_pct, line_discount, line_total, unit_cost)
-               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+               RETURNING id`,
               [
                 saleId,
                 l.item_id,
@@ -1979,9 +2631,19 @@ export function createApiRouter() {
                 l.customer_discount_pct,
                 l.line_discount,
                 l.line_total,
-                l.unit_cost,
+                effectiveUnitCost,
               ]
             );
+            const saleLineId = Number(insertedLine.rows[0].id);
+
+            for (const alloc of fifo.allocations) {
+              await client.query(
+                `INSERT INTO sale_line_layer_allocations (sale_line_id, stock_layer_id, qty, unit_cost)
+                 VALUES ($1, $2, $3, $4)`,
+                [saleLineId, alloc.stock_layer_id, alloc.qty, alloc.unit_cost]
+              );
+            }
+            await recomputeItemFifoSummary(client, l.item_id);
           }
 
           for (const p of paymentCheck.cleanPayments) {
@@ -2014,13 +2676,14 @@ export function createApiRouter() {
           );
 
           for (const l of evaluated.computedLines) {
+            const movementCost = lineEffectiveCosts.get(l.item_id) ?? l.unit_cost;
             await client.query(
               `INSERT INTO stock_movements (item_id, type, qty, unit_cost, reference, note, created_by, created_at)
                VALUES ($1, 'sale', $2, $3, $4, $5, $6, $7)`,
               [
                 l.item_id,
                 -l.qty,
-                l.unit_cost,
+                movementCost,
                 invoiceNo,
                 `Sale to ${evaluated.customer.name} (${evaluated.customer.account_no})`,
                 req.user!.id,
@@ -2085,6 +2748,8 @@ export function createApiRouter() {
         );
 
         if (sale.status === 'completed') {
+          await restoreFifoAllocationsForSale(client, saleId);
+
           const lines = (
             await client.query<{ item_id: number; qty: number; unit_cost: number | null }>(
               'SELECT item_id, qty, unit_cost FROM sale_lines WHERE sale_id = $1',
@@ -2124,6 +2789,440 @@ export function createApiRouter() {
       });
 
       res.json({ sale: await getSaleDetail(saleId, req.user!.role) });
+    })
+  );
+
+  // ---------------- QUOTE & INVOICE COMMENTS ----------------
+  router.get(
+    '/sales/:id/comments',
+    asyncHandler(async (req, res) => {
+      const saleId = Number(req.params.id);
+      const rows = (
+        await query<Record<string, unknown>>(
+          `SELECT sc.*
+           FROM sale_comments sc
+           WHERE sc.sale_id = $1
+           ORDER BY sc.created_at ASC, sc.id ASC`,
+          [saleId]
+        )
+      ).rows;
+      res.json({
+        comments: rows.map((r) => ({
+          id: Number(r.id),
+          sale_id: Number(r.sale_id),
+          user_id: r.user_id ? Number(r.user_id) : null,
+          author_id: r.user_id ? Number(r.user_id) : 0,
+          author_name: String(r.author_name),
+          comment: String(r.comment),
+          body: String(r.comment),
+          created_at: toIsoString(r.created_at),
+        })),
+      });
+    })
+  );
+
+  router.post(
+    '/sales/:id/comments',
+    asyncHandler(async (req: AuthedRequest, res) => {
+      const saleId = Number(req.params.id);
+      const body = String(req.body?.body ?? req.body?.comment ?? '').trim();
+      if (!body) {
+        res.status(400).json({ error: 'Comment text is required.' });
+        return;
+      }
+      const sale = await queryOne<{ id: number }>('SELECT id FROM sales WHERE id = $1', [saleId]);
+      if (!sale) {
+        res.status(404).json({ error: 'Quote or invoice not found.' });
+        return;
+      }
+      const now = new Date().toISOString();
+      const inserted = await queryOne<{ id: number }>(
+        `INSERT INTO sale_comments (sale_id, user_id, author_name, comment, created_at)
+         VALUES ($1, $2, $3, $4, $5)
+         RETURNING id`,
+        [saleId, req.user!.id, req.user!.name, body, now]
+      );
+      res.status(201).json({
+        comment: {
+          id: Number(inserted!.id),
+          sale_id: saleId,
+          user_id: req.user!.id,
+          author_id: req.user!.id,
+          author_name: req.user!.name,
+          comment: body,
+          body,
+          created_at: now,
+        },
+      });
+    })
+  );
+
+  router.delete(
+    '/sales/:id/comments/:commentId',
+    requireRoles('manager', 'owner'),
+    requireDeletePassword(),
+    asyncHandler(async (req, res) => {
+      const saleId = Number(req.params.id);
+      const commentId = Number(req.params.commentId);
+      const existing = await queryOne<{ id: number }>(
+        'SELECT id FROM sale_comments WHERE id = $1 AND sale_id = $2',
+        [commentId, saleId]
+      );
+      if (!existing) {
+        res.status(404).json({ error: 'Comment not found.' });
+        return;
+      }
+      await query('DELETE FROM sale_comments WHERE id = $1', [commentId]);
+      res.json({ ok: true });
+    })
+  );
+
+  // ---------------- REFUNDS & CREDIT NOTES ----------------
+  router.get(
+    '/refunds',
+    asyncHandler(async (req: AuthedRequest, res) => {
+      const dateFrom = String(req.query.date_from || '').trim();
+      const dateTo = String(req.query.date_to || '').trim();
+      const rows = (
+        await query<Record<string, unknown>>(
+          `SELECT r.*, s.invoice_no, s.doc_no, c.name AS customer_name, c.account_no AS customer_account_no,
+                  COALESCE(u.name, 'System') AS created_by_name,
+                  (SELECT COUNT(*) FROM refund_lines rl WHERE rl.refund_id = r.id) AS line_count,
+                  (SELECT COALESCE(SUM(rl.qty), 0) FROM refund_lines rl WHERE rl.refund_id = r.id) AS total_qty
+           FROM refunds r
+           JOIN sales s ON s.id = r.sale_id
+           JOIN customers c ON c.id = r.customer_id
+           LEFT JOIN users u ON u.id = r.processed_by
+           ORDER BY r.created_at DESC, r.id DESC`
+        )
+      ).rows;
+
+      const refunds = rows
+        .map((r) => ({
+          ...r,
+          id: Number(r.id),
+          refund_no: String(r.refund_no),
+          credit_note_no: String(r.refund_no),
+          sale_id: Number(r.sale_id),
+          customer_id: Number(r.customer_id),
+          total_amount: roundMoney(Number(r.total_amount ?? 0)),
+          total: roundMoney(Number(r.total_amount ?? 0)),
+          line_count: Number(r.line_count ?? 0),
+          total_qty: Number(r.total_qty ?? 0),
+          created_at: toIsoString(r.created_at),
+        }))
+        .filter((r) => {
+          const d = String(r.created_at).slice(0, 10);
+          if (dateFrom && d < dateFrom) return false;
+          if (dateTo && d > dateTo) return false;
+          return true;
+        });
+
+      res.json({ refunds });
+    })
+  );
+
+  router.get(
+    '/sales/:id/refunds',
+    asyncHandler(async (req: AuthedRequest, res) => {
+      const saleId = Number(req.params.id);
+      const showCost = canSeeCosts(req.user!.role);
+      const refundRows = (
+        await query<Record<string, unknown>>(
+          `SELECT r.*, COALESCE(u.name, 'System') AS created_by_name
+           FROM refunds r
+           LEFT JOIN users u ON u.id = r.processed_by
+           WHERE r.sale_id = $1
+           ORDER BY r.created_at DESC`,
+          [saleId]
+        )
+      ).rows;
+
+      const refunds = [];
+      for (const r of refundRows) {
+        const lineRows = (
+          await query<Record<string, unknown>>(
+            `SELECT rl.*, i.plu
+             FROM refund_lines rl
+             JOIN items i ON i.id = rl.item_id
+             WHERE rl.refund_id = $1
+             ORDER BY rl.id ASC`,
+            [r.id]
+          )
+        ).rows;
+        refunds.push({
+          id: Number(r.id),
+          refund_no: String(r.refund_no),
+          credit_note_no: String(r.refund_no),
+          sale_id: Number(r.sale_id),
+          customer_id: Number(r.customer_id),
+          method: String(r.method),
+          total_amount: roundMoney(Number(r.total_amount ?? 0)),
+          total: roundMoney(Number(r.total_amount ?? 0)),
+          reason: String(r.reason ?? ''),
+          created_by_name: String(r.created_by_name ?? ''),
+          created_at: toIsoString(r.created_at),
+          lines: lineRows.map((l) => {
+            const base: Record<string, unknown> = {
+              id: Number(l.id),
+              sale_line_id: Number(l.sale_line_id),
+              item_id: Number(l.item_id),
+              plu: String(l.plu),
+              description: String(l.description),
+              qty: Number(l.qty),
+              unit_price: roundMoney(Number(l.unit_price ?? 0)),
+              line_total: roundMoney(Number(l.line_total ?? 0)),
+              restock: Boolean(l.restock),
+              condition_note: String(l.condition_note ?? ''),
+              reason: String(l.condition_note ?? ''),
+            };
+            if (showCost) {
+              base.unit_cost = l.unit_cost === null || l.unit_cost === undefined ? null : roundMoney(Number(l.unit_cost));
+            }
+            return base;
+          }),
+        });
+      }
+      res.json({ refunds });
+    })
+  );
+
+  router.post(
+    '/sales/:id/refund',
+    requireRoles('cashier', 'manager', 'owner'),
+    asyncHandler(async (req: AuthedRequest, res) => {
+      const saleId = Number(req.params.id);
+      const reason = String(req.body?.reason || '').trim();
+      const method = String(req.body?.method || 'cash').trim().toLowerCase();
+      if (!reason) {
+        res.status(400).json({ error: 'Please provide a reason for the refund.' });
+        return;
+      }
+      if (!['cash', 'card', 'eft', 'account'].includes(method)) {
+        res.status(400).json({ error: 'Refund method must be cash, card, eft, or account.' });
+        return;
+      }
+      const rawLines = Array.isArray(req.body?.lines) ? req.body.lines : [];
+      if (rawLines.length === 0) {
+        res.status(400).json({ error: 'Select at least one item to refund.' });
+        return;
+      }
+
+      const now = new Date().toISOString();
+      try {
+        const result = await withTransaction(async (client) => {
+          const sale = await queryOne<{
+            id: number;
+            status: string;
+            customer_id: number;
+            invoice_no: string | null;
+            doc_no: string;
+          }>('SELECT id, status, customer_id, invoice_no, doc_no FROM sales WHERE id = $1', [saleId], client);
+          if (!sale) throw { status: 404, message: 'Invoice not found.' };
+          if (sale.status !== 'completed') {
+            throw { status: 400, message: 'Refunds can only be processed on completed invoices.' };
+          }
+
+          const saleLines = (
+            await client.query<{
+              id: number;
+              item_id: number;
+              description: string;
+              qty: number;
+              unit_price: number;
+              line_total: number;
+              unit_cost: number | null;
+            }>('SELECT id, item_id, description, qty, unit_price, line_total, unit_cost FROM sale_lines WHERE sale_id = $1', [
+              saleId,
+            ])
+          ).rows;
+          const saleLineMap = new Map(saleLines.map((sl) => [Number(sl.id), sl]));
+
+          const priorRefundedRows = (
+            await client.query<{ sale_line_id: number; refunded_qty: number }>(
+              `SELECT rl.sale_line_id, COALESCE(SUM(rl.qty), 0) AS refunded_qty
+               FROM refund_lines rl
+               JOIN refunds r ON r.id = rl.refund_id
+               WHERE r.sale_id = $1
+               GROUP BY rl.sale_line_id`,
+              [saleId]
+            )
+          ).rows;
+          const priorRefundedMap = new Map(priorRefundedRows.map((r) => [Number(r.sale_line_id), Number(r.refunded_qty)]));
+
+          const cleanLines: Array<{
+            saleLine: (typeof saleLines)[number];
+            qty: number;
+            restock: boolean;
+            lineReason: string;
+            lineTotal: number;
+          }> = [];
+          const seenLineIds = new Set<number>();
+          let refundTotal = 0;
+
+          for (const raw of rawLines) {
+            const slId = Number(raw?.sale_line_id);
+            const qty = roundMoney(Number(raw?.qty));
+            if (!slId || !Number.isFinite(qty) || qty <= 0) {
+              throw { status: 400, message: 'Each refund line must have a valid positive quantity.' };
+            }
+            if (seenLineIds.has(slId)) {
+              throw { status: 400, message: 'Duplicate sale line in refund request.' };
+            }
+            seenLineIds.add(slId);
+
+            const sl = saleLineMap.get(slId);
+            if (!sl) {
+              throw { status: 400, message: `Sale line ${slId} does not belong to this invoice.` };
+            }
+            const alreadyRefunded = priorRefundedMap.get(slId) ?? 0;
+            const remaining = roundMoney(Number(sl.qty) - alreadyRefunded);
+            if (qty > remaining + 0.0001) {
+              throw {
+                status: 400,
+                message: `Cannot refund ${qty} x "${sl.description}" — only ${remaining} remaining on invoice.`,
+              };
+            }
+
+            const effectiveUnitPrice = Number(sl.qty) > 0 ? Number(sl.line_total) / Number(sl.qty) : Number(sl.unit_price);
+            const lineTotal = roundMoney(effectiveUnitPrice * qty);
+            refundTotal = roundMoney(refundTotal + lineTotal);
+
+            cleanLines.push({
+              saleLine: sl,
+              qty,
+              restock: raw?.restock !== false,
+              lineReason: String(raw?.reason || reason).trim(),
+              lineTotal,
+            });
+          }
+
+          const creditNoteNo = await nextDocNumber(client, 'CRN');
+          const insertedRefund = await client.query<{ id: number }>(
+            `INSERT INTO refunds (refund_no, sale_id, customer_id, processed_by, method, total_amount, reason, created_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+             RETURNING id`,
+            [creditNoteNo, saleId, sale.customer_id, req.user!.id, method, refundTotal, reason, now]
+          );
+          const refundId = Number(insertedRefund.rows[0].id);
+
+          for (const cl of cleanLines) {
+            const unitCost = cl.saleLine.unit_cost === null ? null : roundMoney(Number(cl.saleLine.unit_cost));
+            const effectivePrice = cl.qty > 0 ? roundMoney(cl.lineTotal / cl.qty) : roundMoney(Number(cl.saleLine.unit_price));
+            await client.query(
+              `INSERT INTO refund_lines (refund_id, sale_line_id, item_id, description, qty, unit_price, line_total, unit_cost, restock, condition_note)
+               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+              [
+                refundId,
+                cl.saleLine.id,
+                cl.saleLine.item_id,
+                cl.saleLine.description,
+                cl.qty,
+                effectivePrice,
+                cl.lineTotal,
+                unitCost,
+                cl.restock,
+                cl.lineReason,
+              ]
+            );
+
+            if (cl.restock) {
+              await client.query(
+                `INSERT INTO stock_movements (item_id, type, qty, unit_cost, reference, note, created_by, created_at)
+                 VALUES ($1, 'customer_return', $2, $3, $4, $5, $6, $7)`,
+                [
+                  cl.saleLine.item_id,
+                  cl.qty,
+                  unitCost,
+                  creditNoteNo,
+                  `Customer return (${sale.invoice_no || sale.doc_no}): ${cl.lineReason}`,
+                  req.user!.id,
+                  now,
+                ]
+              );
+
+              await createStockLayer(client, {
+                itemId: cl.saleLine.item_id,
+                sourceType: 'refund',
+                sourceId: refundId,
+                reference: creditNoteNo,
+                qty: cl.qty,
+                unitCost: unitCost ?? 0,
+                receivedAt: now,
+                userId: req.user!.id,
+                note: `Restocked return from ${sale.invoice_no || sale.doc_no}`,
+              });
+              await recomputeItemFifoSummary(client, cl.saleLine.item_id);
+            }
+          }
+
+          if (method === 'account' && refundTotal > 0) {
+            await client.query(
+              `INSERT INTO account_ledger (customer_id, entry_type, amount, sale_id, method, note, created_by, created_at)
+               VALUES ($1, 'adjustment', $2, $3, 'account', $4, $5, $6)`,
+              [
+                sale.customer_id,
+                -refundTotal,
+                saleId,
+                `Credit Note ${creditNoteNo} (${sale.invoice_no || sale.doc_no}): ${reason}`,
+                req.user!.id,
+                now,
+              ]
+            );
+          }
+
+          return { refundId, creditNoteNo, refundTotal };
+        });
+
+        res.status(201).json({
+          ok: true,
+          refund_id: result.refundId,
+          credit_note_no: result.creditNoteNo,
+          total: result.refundTotal,
+          sale: await getSaleDetail(saleId, req.user!.role),
+        });
+      } catch (err: unknown) {
+        const re = getRuleErrorStatus(err);
+        res.status(re?.status || 500).json({ error: re?.message || 'Could not process refund.' });
+      }
+    })
+  );
+
+  router.delete(
+    '/refunds/:id',
+    requireRoles('manager', 'owner'),
+    requireDeletePassword(),
+    asyncHandler(async (req, res) => {
+      const id = Number(req.params.id);
+      const refund = await queryOne<{ id: number; refund_no: string; sale_id: number }>(
+        'SELECT id, refund_no, sale_id FROM refunds WHERE id = $1',
+        [id]
+      );
+      if (!refund) {
+        res.status(404).json({ error: 'Refund / credit note not found.' });
+        return;
+      }
+
+      await withTransaction(async (client) => {
+        const affectedItems = (
+          await client.query<{ item_id: number }>('SELECT DISTINCT item_id FROM refund_lines WHERE refund_id = $1', [id])
+        ).rows;
+        await client.query(
+          "DELETE FROM stock_movements WHERE type = 'customer_return' AND reference = $1",
+          [refund.refund_no]
+        );
+        await client.query("DELETE FROM stock_layers WHERE source_type = 'refund' AND source_id = $1", [id]);
+        await client.query(
+          'DELETE FROM account_ledger WHERE sale_id = $1 AND note LIKE $2',
+          [refund.sale_id, `Credit Note ${refund.refund_no}%`]
+        );
+        await client.query('DELETE FROM refunds WHERE id = $1', [id]);
+        for (const row of affectedItems) {
+          await recomputeItemFifoSummary(client, Number(row.item_id));
+        }
+      });
+
+      res.json({ ok: true });
     })
   );
 
@@ -2408,11 +3507,19 @@ export function createApiRouter() {
                 now,
               ]
             );
-            await client.query('UPDATE items SET avg_cost = $1, last_cost = $2 WHERE id = $3', [
-              newAvgCost,
-              l.unit_cost,
-              l.item_id,
-            ]);
+            await createStockLayer(client, {
+              itemId: l.item_id,
+              sourceType: 'grv',
+              sourceId: grvId,
+              reference: grvNo,
+              qty: l.qty,
+              unitCost: l.unit_cost,
+              receivedAt: now,
+              userId: req.user!.id,
+              note: `GRV from ${validated.supplier.name}${supplierInvoiceNo ? ` · Inv ${supplierInvoiceNo}` : ''}`,
+            });
+            const fifoSummary = await recomputeItemFifoSummary(client, l.item_id, l.unit_cost);
+            const finalAvgCost = fifoSummary.avg_cost ?? newAvgCost;
 
             if (l.po_line_id) {
               await client.query('UPDATE po_lines SET received_qty = received_qty + $1 WHERE id = $2', [
@@ -2426,7 +3533,7 @@ export function createApiRouter() {
               plu: freshItem.plu,
               description: freshItem.description,
               on_hand: step.on_hand_after,
-              avg_cost: newAvgCost,
+              avg_cost: finalAvgCost,
               last_cost: l.unit_cost,
               step,
             });
@@ -2573,124 +3680,242 @@ export function createApiRouter() {
     })
   );
 
-  // ---------------- CASH-UP (Manager / Owner) ----------------
+  // ---------------- REPORTS ----------------
   router.get(
-    '/cash-ups/summary',
+    '/reports/overview',
     requireRoles('manager', 'owner'),
-    asyncHandler(async (req, res) => {
-      const date = String(req.query.date || getLocalDateString());
-      const salesRow = (await queryOne<{ count: number; total: number }>(
-        `SELECT COUNT(*) AS count, COALESCE(SUM(total), 0) AS total
+    asyncHandler(async (req: AuthedRequest, res) => {
+      const from = String(req.query.from || '2000-01-01');
+      const to = String(req.query.to || '2099-12-31');
+      const showCost = req.user!.role === 'owner';
+
+      const salesAgg = (await queryOne<{
+        invoice_count: number;
+        gross_revenue: number;
+        discount_total: number;
+      }>(
+        `SELECT COUNT(*) AS invoice_count,
+                COALESCE(SUM(total), 0) AS gross_revenue,
+                COALESCE(SUM(discount_total), 0) AS discount_total
          FROM sales
          WHERE status = 'completed'
-           AND TO_CHAR(completed_at AT TIME ZONE 'UTC', 'YYYY-MM-DD') = $1`,
-        [date]
+           AND TO_CHAR(completed_at AT TIME ZONE 'UTC', 'YYYY-MM-DD') BETWEEN $1 AND $2`,
+        [from, to]
+      )) ?? { invoice_count: 0, gross_revenue: 0, discount_total: 0 };
+
+      const refundAgg = (await queryOne<{
+        refund_count: number;
+        refunds_total: number;
+        restocked_qty: number;
+        faulty_qty: number;
+      }>(
+        `SELECT COUNT(DISTINCT r.id) AS refund_count,
+                COALESCE(SUM(rl.line_total), 0) AS refunds_total,
+                COALESCE(SUM(CASE WHEN rl.restock THEN rl.qty ELSE 0 END), 0) AS restocked_qty,
+                COALESCE(SUM(CASE WHEN NOT rl.restock THEN rl.qty ELSE 0 END), 0) AS faulty_qty
+         FROM refunds r
+         LEFT JOIN refund_lines rl ON rl.refund_id = r.id
+         WHERE TO_CHAR(r.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD') BETWEEN $1 AND $2`,
+        [from, to]
+      )) ?? { refund_count: 0, refunds_total: 0, restocked_qty: 0, faulty_qty: 0 };
+
+      const cogsRow = showCost
+        ? await queryOne<{ gross_cogs: number; refunded_restocked_cogs: number }>(
+            `SELECT
+               COALESCE((SELECT SUM(sl.qty * COALESCE(sl.unit_cost, 0))
+                         FROM sale_lines sl JOIN sales s ON s.id = sl.sale_id
+                         WHERE s.status = 'completed'
+                           AND TO_CHAR(s.completed_at AT TIME ZONE 'UTC', 'YYYY-MM-DD') BETWEEN $1 AND $2), 0) AS gross_cogs,
+               COALESCE((SELECT SUM(rl.qty * COALESCE(rl.unit_cost, 0))
+                         FROM refund_lines rl JOIN refunds r ON r.id = rl.refund_id
+                         WHERE rl.restock = TRUE
+                           AND TO_CHAR(r.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD') BETWEEN $1 AND $2), 0) AS refunded_restocked_cogs`,
+            [from, to]
+          )
+        : null;
+
+      const openQuotes = (await queryOne<{ count: number; total: number }>(
+        `SELECT COUNT(*) AS count, COALESCE(SUM(total), 0) AS total FROM sales WHERE status = 'quote'`
       )) ?? { count: 0, total: 0 };
 
-      const splitRows = (
+      const lowStockRow = (await queryOne<{ low_stock_count: number; stock_value: number }>(
+        `SELECT
+           (SELECT COUNT(*) FROM (
+              SELECT i.id FROM items i LEFT JOIN stock_movements sm ON sm.item_id = i.id
+              WHERE i.obsolete = FALSE
+              GROUP BY i.id
+              HAVING COALESCE(SUM(sm.qty), 0) <= i.reorder_level
+            ) t) AS low_stock_count,
+           COALESCE((SELECT SUM(sl.qty_remaining * sl.unit_cost) FROM stock_layers sl WHERE sl.qty_remaining > 0), 0) AS stock_value`
+      )) ?? { low_stock_count: 0, stock_value: 0 };
+
+      const receivablesRow = (await queryOne<{ receivables: number }>(
+        `SELECT COALESCE(SUM(al.amount), 0) AS receivables FROM account_ledger al`
+      )) ?? { receivables: 0 };
+
+      const grossRevenue = roundMoney(Number(salesAgg.gross_revenue));
+      const refundsTotal = roundMoney(Number(refundAgg.refunds_total));
+      const netRevenue = roundMoney(grossRevenue - refundsTotal);
+      const invoiceCount = Number(salesAgg.invoice_count);
+      const avgBasket = invoiceCount > 0 ? roundMoney(grossRevenue / invoiceCount) : 0;
+
+      const fifoCogs = showCost
+        ? roundMoney(Number(cogsRow?.gross_cogs ?? 0) - Number(cogsRow?.refunded_restocked_cogs ?? 0))
+        : null;
+      const grossProfit = showCost && fifoCogs !== null ? roundMoney(netRevenue - fifoCogs) : null;
+      const gpPct =
+        showCost && grossProfit !== null && netRevenue > 0 ? roundMoney((grossProfit / netRevenue) * 100) : null;
+
+      const dailyTrend = (
+        await query<{ day: string; revenue: number; cogs: number; sales_count: number }>(
+          `WITH daily_sales AS (
+             SELECT TO_CHAR(s.completed_at AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS day,
+                    COUNT(DISTINCT s.id) AS sales_count,
+                    COALESCE(SUM(s.total), 0) AS revenue
+             FROM sales s
+             WHERE s.status = 'completed'
+               AND TO_CHAR(s.completed_at AT TIME ZONE 'UTC', 'YYYY-MM-DD') BETWEEN $1 AND $2
+             GROUP BY 1
+           ),
+           daily_cogs AS (
+             SELECT TO_CHAR(s.completed_at AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS day,
+                    COALESCE(SUM(sl.qty * COALESCE(sl.unit_cost, 0)), 0) AS cogs
+             FROM sale_lines sl
+             JOIN sales s ON s.id = sl.sale_id
+             WHERE s.status = 'completed'
+               AND TO_CHAR(s.completed_at AT TIME ZONE 'UTC', 'YYYY-MM-DD') BETWEEN $1 AND $2
+             GROUP BY 1
+           )
+           SELECT ds.day, ds.sales_count, ds.revenue, COALESCE(dc.cogs, 0) AS cogs
+           FROM daily_sales ds
+           LEFT JOIN daily_cogs dc ON dc.day = ds.day
+           ORDER BY ds.day ASC`,
+          [from, to]
+        )
+      ).rows.map((d) => ({
+        day: d.day,
+        sales_count: Number(d.sales_count),
+        revenue: roundMoney(Number(d.revenue)),
+        cogs: showCost ? roundMoney(Number(d.cogs)) : null,
+      }));
+
+      const superGroupBreakdown = (
+        await query<{
+          super_group_id: number | null;
+          super_group_name: string;
+          qty_sold: number;
+          revenue: number;
+          cogs: number;
+        }>(
+          `SELECT sg.id AS super_group_id,
+                  COALESCE(sg.name, 'Uncategorized') AS super_group_name,
+                  COALESCE(SUM(sl.qty), 0) AS qty_sold,
+                  COALESCE(SUM(sl.line_total), 0) AS revenue,
+                  COALESCE(SUM(sl.qty * COALESCE(sl.unit_cost, 0)), 0) AS cogs
+           FROM sale_lines sl
+           JOIN sales s ON s.id = sl.sale_id
+           JOIN items i ON i.id = sl.item_id
+           LEFT JOIN super_groups sg ON sg.id = i.super_group_id
+           WHERE s.status = 'completed'
+             AND TO_CHAR(s.completed_at AT TIME ZONE 'UTC', 'YYYY-MM-DD') BETWEEN $1 AND $2
+           GROUP BY sg.id, sg.name
+           ORDER BY revenue DESC`,
+          [from, to]
+        )
+      ).rows.map((r) => {
+        const rev = roundMoney(Number(r.revenue));
+        const cogs = showCost ? roundMoney(Number(r.cogs)) : null;
+        const gp = showCost && cogs !== null ? roundMoney(rev - cogs) : null;
+        return {
+          super_group_id: r.super_group_id ? Number(r.super_group_id) : null,
+          super_group_name: String(r.super_group_name),
+          qty_sold: Number(r.qty_sold),
+          revenue: rev,
+          cogs,
+          gp,
+          gp_pct: showCost && gp !== null && rev > 0 ? roundMoney((gp / rev) * 100) : null,
+        };
+      });
+
+      const paymentMethods = (
         await query<{ method: string; total: number }>(
           `SELECT p.method, COALESCE(SUM(p.amount), 0) AS total
            FROM payments p
            JOIN sales s ON s.id = p.sale_id
            WHERE s.status = 'completed'
-             AND TO_CHAR(s.completed_at AT TIME ZONE 'UTC', 'YYYY-MM-DD') = $1
-           GROUP BY p.method`,
-          [date]
+             AND TO_CHAR(s.completed_at AT TIME ZONE 'UTC', 'YYYY-MM-DD') BETWEEN $1 AND $2
+           GROUP BY p.method
+           ORDER BY total DESC`,
+          [from, to]
         )
-      ).rows;
-
-      const expected = { cash: 0, card: 0, eft: 0, account: 0 };
-      for (const r of splitRows) {
-        if (r.method in expected) {
-          expected[r.method as keyof typeof expected] = roundMoney(r.total);
-        }
-      }
-
-      const history = (
-        await query<Record<string, unknown>>(
-          `SELECT cu.*, u.name AS created_by_name
-           FROM cash_ups cu
-           JOIN users u ON u.id = cu.created_by
-           ORDER BY cu.cash_up_date DESC, cu.created_at DESC
-           LIMIT 30`
-        )
-      ).rows.map((cu) => ({ ...cu, created_at: toIsoString(cu.created_at) }));
+      ).rows.map((p) => ({ method: String(p.method), total: roundMoney(Number(p.total)) }));
 
       res.json({
-        date,
-        sales_count: Number(salesRow.count),
-        sales_total: roundMoney(salesRow.total),
-        expected,
-        history,
+        kpis: {
+          gross_revenue: grossRevenue,
+          refunds_total: refundsTotal,
+          refund_count: Number(refundAgg.refund_count),
+          restocked_qty: Number(refundAgg.restocked_qty),
+          faulty_qty: Number(refundAgg.faulty_qty),
+          net_revenue: netRevenue,
+          discount_total: roundMoney(Number(salesAgg.discount_total)),
+          invoice_count: invoiceCount,
+          avg_basket: avgBasket,
+          fifo_cogs: fifoCogs,
+          gross_profit: grossProfit,
+          gp_pct: gpPct,
+          open_quotes_count: Number(openQuotes.count),
+          open_quotes_value: roundMoney(Number(openQuotes.total)),
+          low_stock_count: Number(lowStockRow.low_stock_count),
+          stock_value: showCost ? roundMoney(Number(lowStockRow.stock_value)) : null,
+          receivables_balance: roundMoney(Number(receivablesRow.receivables)),
+        },
+        daily_trend: dailyTrend,
+        super_group_breakdown: superGroupBreakdown,
+        payment_methods: paymentMethods,
       });
     })
   );
 
-  router.post(
-    '/cash-ups',
+  router.get(
+    '/reports/refunds',
     requireRoles('manager', 'owner'),
-    asyncHandler(async (req: AuthedRequest, res) => {
-      const date = String(req.body?.cash_up_date || getLocalDateString());
-      const cashCounted = roundMoney(Number(req.body?.cash_counted));
-      const notes = String(req.body?.notes || '').trim();
-      if (!Number.isFinite(cashCounted) || cashCounted < 0) {
-        res.status(400).json({ error: 'Counted cash must be zero or positive.' });
-        return;
-      }
+    asyncHandler(async (req, res) => {
+      const from = String(req.query.from || '2000-01-01');
+      const to = String(req.query.to || '2099-12-31');
 
-      const salesRow = (await queryOne<{ count: number }>(
-        `SELECT COUNT(*) AS count
-         FROM sales
-         WHERE status = 'completed'
-           AND TO_CHAR(completed_at AT TIME ZONE 'UTC', 'YYYY-MM-DD') = $1`,
-        [date]
-      )) ?? { count: 0 };
-
-      const splitRows = (
-        await query<{ method: string; total: number }>(
-          `SELECT p.method, COALESCE(SUM(p.amount), 0) AS total
-           FROM payments p
-           JOIN sales s ON s.id = p.sale_id
-           WHERE s.status = 'completed'
-             AND TO_CHAR(s.completed_at AT TIME ZONE 'UTC', 'YYYY-MM-DD') = $1
-           GROUP BY p.method`,
-          [date]
+      const rows = (
+        await query<Record<string, unknown>>(
+          `SELECT r.id, r.refund_no AS credit_note_no, r.method, r.total_amount AS total, r.reason, r.created_at,
+                  s.invoice_no, s.doc_no,
+                  c.name AS customer_name, c.account_no AS customer_account_no,
+                  COALESCE(u.name, 'System') AS created_by_name,
+                  rl.item_id, i.plu, rl.description, rl.qty, rl.line_total, rl.restock, rl.condition_note AS line_reason
+           FROM refunds r
+           JOIN sales s ON s.id = r.sale_id
+           JOIN customers c ON c.id = r.customer_id
+           LEFT JOIN users u ON u.id = r.processed_by
+           JOIN refund_lines rl ON rl.refund_id = r.id
+           JOIN items i ON i.id = rl.item_id
+           WHERE TO_CHAR(r.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD') BETWEEN $1 AND $2
+           ORDER BY r.created_at DESC, r.id DESC`,
+          [from, to]
         )
-      ).rows;
+      ).rows.map((r) => ({
+        ...r,
+        id: Number(r.id),
+        item_id: Number(r.item_id),
+        qty: Number(r.qty),
+        total: roundMoney(Number(r.total ?? 0)),
+        line_total: roundMoney(Number(r.line_total ?? 0)),
+        restock: Boolean(r.restock),
+        created_at: toIsoString(r.created_at),
+      }));
 
-      const exp = { cash: 0, card: 0, eft: 0, account: 0 };
-      for (const r of splitRows) {
-        if (r.method in exp) {
-          exp[r.method as keyof typeof exp] = roundMoney(r.total);
-        }
-      }
-      const difference = roundMoney(cashCounted - exp.cash);
-      const now = new Date().toISOString();
-
-      const inserted = await queryOne<{ id: number }>(
-        `INSERT INTO cash_ups (cash_up_date, cash_expected, card_expected, eft_expected, account_expected, sales_count, cash_counted, cash_difference, notes, created_by, created_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
-         RETURNING id`,
-        [
-          date,
-          exp.cash,
-          exp.card,
-          exp.eft,
-          exp.account,
-          salesRow.count,
-          cashCounted,
-          difference,
-          notes,
-          req.user!.id,
-          now,
-        ]
-      );
-
-      res.status(201).json({ id: Number(inserted!.id), cash_difference: difference });
+      res.json({ rows });
     })
   );
 
-  // ---------------- REPORTS ----------------
   router.get(
     '/reports/sales-by-day',
     requireRoles('manager', 'owner'),
@@ -2827,22 +4052,31 @@ export function createApiRouter() {
           id: number;
           plu: string;
           description: string;
+          super_group_name: string | null;
+          group_name: string | null;
           sell_price: number;
           avg_cost: number | null;
           on_hand: number;
+          fifo_stock_value: number;
           qty_sold: number;
           revenue: number;
           cogs: number;
         }>(
-          `SELECT i.id, i.plu, i.description, i.sell_price, i.avg_cost,
+          `SELECT i.id, i.plu, i.description,
+                  sg.name AS super_group_name,
+                  g.name AS group_name,
+                  i.sell_price, i.avg_cost,
                   COALESCE((SELECT SUM(sm.qty) FROM stock_movements sm WHERE sm.item_id = i.id), 0) AS on_hand,
+                  COALESCE((SELECT SUM(sl_l.qty_remaining * sl_l.unit_cost) FROM stock_layers sl_l WHERE sl_l.item_id = i.id AND sl_l.qty_remaining > 0), 0) AS fifo_stock_value,
                   COALESCE(SUM(CASE WHEN s.status = 'completed' AND TO_CHAR(s.completed_at AT TIME ZONE 'UTC', 'YYYY-MM-DD') BETWEEN $1 AND $2 THEN sl.qty ELSE 0 END), 0) AS qty_sold,
                   COALESCE(SUM(CASE WHEN s.status = 'completed' AND TO_CHAR(s.completed_at AT TIME ZONE 'UTC', 'YYYY-MM-DD') BETWEEN $1 AND $2 THEN sl.line_total ELSE 0 END), 0) AS revenue,
                   COALESCE(SUM(CASE WHEN s.status = 'completed' AND TO_CHAR(s.completed_at AT TIME ZONE 'UTC', 'YYYY-MM-DD') BETWEEN $1 AND $2 THEN sl.qty * COALESCE(sl.unit_cost, 0) ELSE 0 END), 0) AS cogs
            FROM items i
+           LEFT JOIN super_groups sg ON sg.id = i.super_group_id
+           LEFT JOIN groups g ON g.id = i.group_id
            LEFT JOIN sale_lines sl ON sl.item_id = i.id
            LEFT JOIN sales s ON s.id = sl.sale_id
-           GROUP BY i.id
+           GROUP BY i.id, sg.name, g.name
            ORDER BY revenue DESC, i.plu ASC`,
           [from, to]
         )
@@ -2855,6 +4089,12 @@ export function createApiRouter() {
             : null;
         const realizedGp = roundMoney(r.revenue - r.cogs);
         const realizedGpPct = r.revenue > 0 ? roundMoney((realizedGp / r.revenue) * 100) : null;
+        const stockVal =
+          Number(r.fifo_stock_value) > 0
+            ? roundMoney(Number(r.fifo_stock_value))
+            : r.avg_cost !== null
+              ? roundMoney(r.on_hand * r.avg_cost)
+              : null;
         return {
           ...r,
           revenue: roundMoney(r.revenue),
@@ -2862,7 +4102,7 @@ export function createApiRouter() {
           realized_gp: realizedGp,
           realized_gp_pct: realizedGpPct,
           catalogue_gp_pct: catalogueGpPct,
-          stock_value: r.avg_cost !== null ? roundMoney(r.on_hand * r.avg_cost) : null,
+          stock_value: stockVal,
         };
       });
 
@@ -3001,15 +4241,256 @@ export function createApiRouter() {
     })
   );
 
-  // Explicit protection against deleting business records (mark inactive/obsolete or void instead)
+  // ---------------- PASSWORD-GATED HARD DELETES ----------------
   router.delete(
-    ['/items/:id', '/customers/:id', '/suppliers/:id', '/sales/:id', '/purchase-orders/:id', '/grvs/:id', '/users/:id'],
-    (_req, res) => {
-      res.status(405).json({
-        error: 'Records with history cannot be deleted. Mark items obsolete, deactivate accounts/users, or void documents instead.',
-      });
-    }
+    '/items/:id',
+    requireRoles('manager', 'owner'),
+    requireDeletePassword(),
+    asyncHandler(async (req, res) => {
+      const id = Number(req.params.id);
+      const existing = await queryOne<{ id: number; photo_key: string | null }>(
+        'SELECT id, photo_key FROM items WHERE id = $1',
+        [id]
+      );
+      if (!existing) {
+        res.status(404).json({ error: 'Item not found.' });
+        return;
+      }
+      await query('DELETE FROM items WHERE id = $1', [id]);
+      if (existing.photo_key && isStorageEnabled()) {
+        await deleteObjectBestEffort(existing.photo_key).catch(() => undefined);
+      }
+      res.json({ ok: true });
+    })
   );
+
+  router.delete(
+    '/customers/:id',
+    requireRoles('manager', 'owner'),
+    requireDeletePassword(),
+    asyncHandler(async (req, res) => {
+      const id = Number(req.params.id);
+      const customer = await queryOne<{ id: number; account_no: string }>(
+        'SELECT id, account_no FROM customers WHERE id = $1',
+        [id]
+      );
+      if (!customer) {
+        res.status(404).json({ error: 'Customer not found.' });
+        return;
+      }
+      if (customer.account_no === 'WALKIN') {
+        res.status(400).json({ error: 'The default Walk-In Cash Customer cannot be deleted.' });
+        return;
+      }
+      await withTransaction(async (client) => {
+        const saleRows = (await client.query<{ id: number }>('SELECT id FROM sales WHERE customer_id = $1', [id])).rows;
+        for (const s of saleRows) {
+          await client.query('DELETE FROM account_ledger WHERE sale_id = $1', [s.id]);
+        }
+        await client.query('DELETE FROM account_ledger WHERE customer_id = $1', [id]);
+        await client.query('DELETE FROM refunds WHERE customer_id = $1', [id]);
+        await client.query('DELETE FROM sales WHERE customer_id = $1', [id]);
+        await client.query('DELETE FROM customers WHERE id = $1', [id]);
+      });
+      res.json({ ok: true });
+    })
+  );
+
+  router.delete(
+    '/suppliers/:id',
+    requireRoles('manager', 'owner'),
+    requireDeletePassword(),
+    asyncHandler(async (req, res) => {
+      const id = Number(req.params.id);
+      const supplier = await queryOne<{ id: number }>('SELECT id FROM suppliers WHERE id = $1', [id]);
+      if (!supplier) {
+        res.status(404).json({ error: 'Supplier not found.' });
+        return;
+      }
+      await withTransaction(async (client) => {
+        await client.query('UPDATE items SET supplier_id = NULL WHERE supplier_id = $1', [id]);
+        await client.query('DELETE FROM grvs WHERE supplier_id = $1', [id]);
+        await client.query('DELETE FROM purchase_orders WHERE supplier_id = $1', [id]);
+        await client.query('DELETE FROM suppliers WHERE id = $1', [id]);
+      });
+      res.json({ ok: true });
+    })
+  );
+
+  router.delete(
+    '/sales/:id',
+    requireRoles('manager', 'owner'),
+    requireDeletePassword(),
+    asyncHandler(async (req, res) => {
+      const id = Number(req.params.id);
+      const sale = await queryOne<{ id: number; status: string; invoice_no: string | null; doc_no: string }>(
+        'SELECT id, status, invoice_no, doc_no FROM sales WHERE id = $1',
+        [id]
+      );
+      if (!sale) {
+        res.status(404).json({ error: 'Quote or invoice not found.' });
+        return;
+      }
+
+      await withTransaction(async (client) => {
+        const affectedItems = (
+          await client.query<{ item_id: number }>('SELECT DISTINCT item_id FROM sale_lines WHERE sale_id = $1', [id])
+        ).rows;
+
+        if (sale.status === 'completed') {
+          await restoreFifoAllocationsForSale(client, id);
+        }
+
+        const refundRows = (
+          await client.query<{ id: number; refund_no: string }>(
+            'SELECT id, refund_no FROM refunds WHERE sale_id = $1',
+            [id]
+          )
+        ).rows;
+        for (const r of refundRows) {
+          await client.query("DELETE FROM stock_movements WHERE type = 'customer_return' AND reference = $1", [
+            r.refund_no,
+          ]);
+          await client.query("DELETE FROM stock_layers WHERE source_type = 'refund' AND source_id = $1", [r.id]);
+        }
+
+        if (sale.invoice_no) {
+          await client.query("DELETE FROM stock_movements WHERE type = 'sale' AND reference = $1", [sale.invoice_no]);
+        }
+        await client.query("DELETE FROM stock_movements WHERE type = 'adjustment' AND reference = $1", [
+          `VOID-${sale.invoice_no || sale.doc_no}`,
+        ]);
+
+        await client.query('DELETE FROM account_ledger WHERE sale_id = $1', [id]);
+        await client.query('DELETE FROM sales WHERE id = $1', [id]);
+
+        for (const row of affectedItems) {
+          await recomputeItemFifoSummary(client, Number(row.item_id));
+        }
+      });
+
+      res.json({ ok: true });
+    })
+  );
+
+  router.delete(
+    '/purchase-orders/:id',
+    requireRoles('manager', 'owner'),
+    requireDeletePassword(),
+    asyncHandler(async (req, res) => {
+      const id = Number(req.params.id);
+      const po = await queryOne<{ id: number }>('SELECT id FROM purchase_orders WHERE id = $1', [id]);
+      if (!po) {
+        res.status(404).json({ error: 'Purchase order not found.' });
+        return;
+      }
+      await withTransaction(async (client) => {
+        await client.query('UPDATE grvs SET purchase_order_id = NULL WHERE purchase_order_id = $1', [id]);
+        await client.query('DELETE FROM purchase_orders WHERE id = $1', [id]);
+      });
+      res.json({ ok: true });
+    })
+  );
+
+  router.delete(
+    '/grvs/:id',
+    requireRoles('manager', 'owner'),
+    requireDeletePassword(),
+    asyncHandler(async (req, res) => {
+      const id = Number(req.params.id);
+      const grv = await queryOne<{ id: number; grv_no: string; purchase_order_id: number | null; invoice_file_key: string | null }>(
+        'SELECT id, grv_no, purchase_order_id, invoice_file_key FROM grvs WHERE id = $1',
+        [id]
+      );
+      if (!grv) {
+        res.status(404).json({ error: 'GRV not found.' });
+        return;
+      }
+
+      await withTransaction(async (client) => {
+        const grvLines = (
+          await client.query<{ item_id: number; po_line_id: number | null; qty: number }>(
+            'SELECT item_id, po_line_id, qty FROM grv_lines WHERE grv_id = $1',
+            [id]
+          )
+        ).rows;
+
+        for (const gl of grvLines) {
+          if (gl.po_line_id) {
+            await client.query(
+              'UPDATE po_lines SET received_qty = GREATEST(0, received_qty - $1) WHERE id = $2',
+              [gl.qty, gl.po_line_id]
+            );
+          }
+        }
+
+        await client.query("DELETE FROM stock_movements WHERE type = 'purchase' AND reference = $1", [grv.grv_no]);
+        await client.query("DELETE FROM stock_layers WHERE source_type = 'grv' AND source_id = $1", [id]);
+        await client.query('DELETE FROM grvs WHERE id = $1', [id]);
+
+        const uniqueItemIds = Array.from(new Set(grvLines.map((gl) => Number(gl.item_id))));
+        for (const itemId of uniqueItemIds) {
+          await recomputeItemFifoSummary(client, itemId);
+        }
+
+        if (grv.purchase_order_id) {
+          const poLines = (
+            await client.query<{ qty: number; received_qty: number }>(
+              'SELECT qty, received_qty FROM po_lines WHERE po_id = $1',
+              [grv.purchase_order_id]
+            )
+          ).rows;
+          const allReceived = poLines.length > 0 && poLines.every((pl) => pl.received_qty >= pl.qty);
+          const anyReceived = poLines.some((pl) => pl.received_qty > 0);
+          const poStatus = allReceived ? 'received' : anyReceived ? 'partial' : 'open';
+          await client.query('UPDATE purchase_orders SET status = $1 WHERE id = $2', [poStatus, grv.purchase_order_id]);
+        }
+      });
+
+      if (grv.invoice_file_key && isStorageEnabled()) {
+        await deleteObjectBestEffort(grv.invoice_file_key).catch(() => undefined);
+      }
+
+      res.json({ ok: true });
+    })
+  );
+
+  router.delete(
+    '/users/:id',
+    requireRoles('owner'),
+    requireDeletePassword(),
+    asyncHandler(async (req: AuthedRequest, res) => {
+      const id = Number(req.params.id);
+      if (id === req.user!.id) {
+        res.status(400).json({ error: 'You cannot delete your own currently signed-in owner account.' });
+        return;
+      }
+      const user = await queryOne<{ id: number }>('SELECT id FROM users WHERE id = $1', [id]);
+      if (!user) {
+        res.status(404).json({ error: 'User not found.' });
+        return;
+      }
+      await withTransaction(async (client) => {
+        await client.query('UPDATE sales SET operator_id = $1 WHERE operator_id = $2', [req.user!.id, id]);
+        await client.query('UPDATE sales SET discount_approved_by = NULL WHERE discount_approved_by = $1', [id]);
+        await client.query('UPDATE sales SET voided_by = NULL WHERE voided_by = $1', [id]);
+        await client.query('UPDATE stock_movements SET created_by = $1 WHERE created_by = $2', [req.user!.id, id]);
+        await client.query('UPDATE price_history SET changed_by = $1 WHERE changed_by = $2', [req.user!.id, id]);
+        await client.query('UPDATE account_ledger SET created_by = $1 WHERE created_by = $2', [req.user!.id, id]);
+        await client.query('UPDATE purchase_orders SET created_by = $1 WHERE created_by = $2', [req.user!.id, id]);
+        await client.query('UPDATE grvs SET received_by = $1 WHERE received_by = $2', [req.user!.id, id]);
+        await client.query('UPDATE sale_comments SET user_id = $1 WHERE user_id = $2', [req.user!.id, id]);
+        await client.query('UPDATE refunds SET processed_by = $1 WHERE processed_by = $2', [req.user!.id, id]);
+        await client.query('UPDATE stock_layers SET created_by = NULL WHERE created_by = $1', [id]);
+        await client.query('DELETE FROM users WHERE id = $1', [id]);
+      });
+      res.json({ ok: true });
+    })
+  );
+
+  router.use((_req, res) => {
+    res.status(404).json({ error: 'API endpoint not found.' });
+  });
 
   // Central async error handler for Express 4
   router.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {

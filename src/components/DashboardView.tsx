@@ -1,5 +1,5 @@
 import React, { useEffect, useState, useCallback } from 'react';
-import { Plus, Calculator, ArrowUpRight, AlertTriangle } from 'lucide-react';
+import { Plus, ArrowUpRight, AlertTriangle } from 'lucide-react';
 import { apiRequest } from '../lib/api';
 import { formatDateTime, formatQty, formatRand } from '../lib/format';
 import { useAuth } from '../context/AuthContext';
@@ -94,16 +94,6 @@ export function DashboardView({
         </div>
 
         <div className="flex items-center gap-3">
-          {isManagerOrOwner && (
-            <button
-              type="button"
-              onClick={() => onNavigate('cashup')}
-              className="min-h-[44px] px-4 py-2 rounded-lg border border-[#DDE3DC] bg-white hover:bg-gray-50 text-gray-800 text-sm font-medium flex items-center gap-2 transition-colors cursor-pointer whitespace-nowrap"
-            >
-              <Calculator className="w-4 h-4 text-[#0F766E]" />
-              <span>Cash-up</span>
-            </button>
-          )}
           <button
             type="button"
             onClick={() => onNavigate('pos')}

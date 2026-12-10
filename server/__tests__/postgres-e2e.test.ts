@@ -131,11 +131,6 @@ test(
         /Completed or voided sales cannot be edited/
       );
 
-      await assert.rejects(
-        () => query('DELETE FROM items WHERE id = $1', [mirrorId]),
-        /Items with history cannot be deleted/
-      );
-
       // 5. GRV Receipt + Weighted Average Cost + Avg Cost Trace
       const sups = await req<{ suppliers: Array<{ id: number; code: string }> }>('/suppliers', { token: ownerToken });
       const bajaj = sups.data.suppliers.find((s) => s.code === 'BAJAJ-1')!;
@@ -163,15 +158,19 @@ test(
       assert.equal(trace.status, 200);
       assert.equal(trace.data.matches_stored, true);
 
-      // 6. All Reports + Cash-up + GRV detail
+      // 6. All Reports + V2 Overview + GRV detail (cash-ups removed in V2)
       for (const rpt of [
+        '/reports/overview',
+        '/reports/refunds',
         '/reports/sales-by-day',
         '/reports/sales-by-item',
         '/reports/sales-by-customer',
         '/reports/low-stock',
         '/reports/account-balances',
         '/reports/margin-by-item',
-        '/cash-ups/summary',
+        '/super-groups',
+        '/groups',
+        '/refunds',
         '/sales',
         '/grvs',
         `/grvs/${grv.data.grv_id}`,
@@ -179,8 +178,126 @@ test(
         const r = await req(rpt, { token: ownerToken });
         assert.equal(r.status, 200, `Expected 200 on ${rpt}, got ${r.status}: ${JSON.stringify(r.data)}`);
       }
+      const removedCashUp = await req('/cash-ups/summary', { token: ownerToken });
+      assert.equal(removedCashUp.status, 404);
 
-      // 7. Realtime config + sealing
+      // 7. V2 FIFO multi-layer costing + Unit Cost Edit + Comments + Refunds + Password-gated Delete
+      const sgs = await req<{ super_groups: Array<{ id: number; name: string }> }>('/super-groups', { token: ownerToken });
+      const grps = await req<{ groups: Array<{ id: number; super_group_id: number; name: string }> }>('/groups', {
+        token: ownerToken,
+      });
+      assert.ok(sgs.data.super_groups.length >= 5);
+      assert.ok(grps.data.groups.length >= 10);
+
+      const fifoItemRes = await req<{ id: number }>('/items', {
+        method: 'POST',
+        token: ownerToken,
+        body: {
+          plu: 'FIFO-TEST-1',
+          description: 'FIFO Test Shock Absorber',
+          super_group_id: sgs.data.super_groups[0].id,
+          group_id: grps.data.groups.find((g) => g.super_group_id === sgs.data.super_groups[0].id)?.id ?? null,
+          supplier_id: bajaj.id,
+          sell_price: 120,
+          avg_cost: 58,
+          opening_qty: 6,
+        },
+      });
+      assert.equal(fifoItemRes.status, 201);
+      const fifoItemId = fifoItemRes.data.id;
+
+      // Receive 10 more @ R65 via GRV
+      const fifoGrv = await req<{ grv_id: number }>('/grvs', {
+        method: 'POST',
+        token: ownerToken,
+        body: {
+          supplier_id: bajaj.id,
+          lines: [{ item_id: fifoItemId, qty: 10, unit_cost: 65 }],
+        },
+      });
+      assert.equal(fifoGrv.status, 201);
+
+      // Sell 8 units: 6 @ R58 + 2 @ R65 => total COGS = 478 => effective unit_cost = 59.75
+      const fifoSale = await req<{ sale: { id: number; lines: Array<{ id: number; unit_cost: number }> } }>(
+        '/sales/new/complete',
+        {
+          method: 'POST',
+          token: ownerToken,
+          body: {
+            customer_id: quickCust.data.customer.id,
+            lines: [{ item_id: fifoItemId, qty: 8 }],
+            payments: [{ method: 'cash', amount: 960 }],
+          },
+        }
+      );
+      assert.equal(fifoSale.status, 200);
+      assert.equal(fifoSale.data.sale.lines[0].unit_cost, 59.75);
+
+      const histAfterSale = await req<{
+        fifo_layers: Array<{ id: number; qty_remaining: number; unit_cost: number }>;
+        sales: unknown[];
+        grvs: unknown[];
+      }>(`/items/${fifoItemId}/history`, { token: ownerToken });
+      assert.equal(histAfterSale.status, 200);
+      assert.equal(histAfterSale.data.grvs.length, 1);
+      assert.equal(histAfterSale.data.sales.length, 1);
+      const openLayer = histAfterSale.data.fifo_layers.find((l) => l.qty_remaining > 0)!;
+      assert.equal(openLayer.qty_remaining, 8);
+      assert.equal(openLayer.unit_cost, 65);
+
+      // Edit unit cost on item
+      const editCost = await req<{ ok: boolean; avg_cost: number }>(`/items/${fifoItemId}/cost`, {
+        method: 'PUT',
+        token: ownerToken,
+        body: { unit_cost: 68, note: 'Supplier adjustment' },
+      });
+      assert.equal(editCost.status, 200);
+      assert.equal(editCost.data.avg_cost, 68);
+
+      // Add comment to sale
+      const addComment = await req<{ comment: { id: number; body: string } }>(
+        `/sales/${fifoSale.data.sale.id}/comments`,
+        {
+          method: 'POST',
+          token: ownerToken,
+          body: { body: 'Customer requested warranty note' },
+        }
+      );
+      assert.equal(addComment.status, 201);
+
+      // Refund 1 unit (restock = true)
+      const refundRes = await req<{ credit_note_no: string; total: number }>(
+        `/sales/${fifoSale.data.sale.id}/refund`,
+        {
+          method: 'POST',
+          token: ownerToken,
+          body: {
+            reason: 'Unit returned unused',
+            method: 'cash',
+            lines: [{ sale_line_id: fifoSale.data.sale.lines[0].id, qty: 1, restock: true }],
+          },
+        }
+      );
+      assert.equal(refundRes.status, 201);
+      assert.match(refundRes.data.credit_note_no, /^CRN/);
+      assert.equal(refundRes.data.total, 120);
+
+      // Password-gated hard delete: wrong password -> 403, tayla@123 -> 200
+      const badDel = await req(`/items/${fifoItemId}`, {
+        method: 'DELETE',
+        token: ownerToken,
+        body: { delete_password: 'wrong' },
+      });
+      assert.equal(badDel.status, 403);
+
+      const goodDel = await req(`/items/${fifoItemId}`, {
+        method: 'DELETE',
+        token: ownerToken,
+        body: { delete_password: process.env.DELETE_PASSWORD || 'tayla@123' },
+      });
+      assert.equal(goodDel.status, 200);
+
+      // 8. Realtime config + sealing
       const rtCfg = await req<{ enabled: boolean; url: string }>('/realtime/config', { token: cashierToken });
       assert.equal(rtCfg.status, 200);
       assert.equal(rtCfg.data.enabled, true);

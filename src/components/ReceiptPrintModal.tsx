@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { createPortal } from 'react-dom';
 import { Printer, X, FileText, Receipt } from 'lucide-react';
-import type { SaleDetail } from '../types';
+import type { Refund, SaleDetail } from '../types';
 import { formatDateTime, formatQty, formatRand, roundMoney } from '../lib/format';
 
 export type PrintFormat = 'a5' | 'thermal';
@@ -28,6 +28,7 @@ function savePrintFormat(fmt: PrintFormat): void {
 
 interface ReceiptPrintModalProps {
   sale: SaleDetail;
+  refund?: Refund | null;
   initialFormat?: PrintFormat;
   onClose: () => void;
 }
@@ -47,8 +48,36 @@ function paymentMethodLabel(method: string): string {
   }
 }
 
-export function ReceiptPrintModal({ sale, initialFormat, onClose }: ReceiptPrintModalProps) {
+export function ReceiptPrintModal({ sale: rawSale, refund, initialFormat, onClose }: ReceiptPrintModalProps) {
   const [format, setFormat] = useState<PrintFormat>(() => initialFormat ?? readSavedPrintFormat());
+
+  const sale = useMemo<SaleDetail>(() => {
+    if (!refund) return rawSale;
+    return {
+      ...rawSale,
+      invoice_no: refund.credit_note_no,
+      status: 'completed',
+      total: refund.total,
+      discount_total: 0,
+      sale_discount: 0,
+      notes: `Credit Note Reason: ${refund.reason}${rawSale.invoice_no ? ` · Original Invoice: ${rawSale.invoice_no}` : ''}`,
+      completed_at: refund.created_at,
+      lines: (refund.lines || []).map((rl) => ({
+        id: rl.id,
+        item_id: rl.item_id,
+        plu: rl.plu || '',
+        description: `${rl.description} [${rl.restock ? 'Restocked' : 'Faulty'}]`,
+        qty: rl.qty,
+        base_unit_price: rl.unit_price,
+        unit_price: rl.unit_price,
+        customer_discount_pct: 0,
+        line_discount: 0,
+        line_total: rl.line_total,
+        on_hand: 0,
+      })),
+      payments: [{ method: refund.method, amount: refund.total, reference: refund.credit_note_no }],
+    };
+  }, [rawSale, refund]);
 
   const handleSelectFormat = (next: PrintFormat) => {
     setFormat(next);
@@ -84,11 +113,12 @@ export function ReceiptPrintModal({ sale, initialFormat, onClose }: ReceiptPrint
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [onClose]);
 
-  const isInvoice = sale.status === 'completed';
-  const isVoid = sale.status === 'void';
-  const isQuote = sale.status === 'quote';
+  const isCreditNote = Boolean(refund);
+  const isInvoice = !isCreditNote && sale.status === 'completed';
+  const isVoid = !isCreditNote && sale.status === 'void';
+  const isQuote = !isCreditNote && sale.status === 'quote';
 
-  const docTitle = isInvoice ? 'INVOICE' : isVoid ? 'VOIDED DOCUMENT' : 'QUOTATION';
+  const docTitle = isCreditNote ? 'CREDIT NOTE' : isInvoice ? 'INVOICE' : isVoid ? 'VOIDED DOCUMENT' : 'QUOTATION';
   const docNumber = sale.invoice_no || sale.doc_no;
   const docTimestamp = formatDateTime(sale.completed_at || sale.created_at);
 
@@ -124,7 +154,7 @@ export function ReceiptPrintModal({ sale, initialFormat, onClose }: ReceiptPrint
           <div className="flex flex-wrap items-center gap-3">
             <div>
               <div className="text-sm font-semibold text-gray-900 leading-tight">
-                {isInvoice ? 'Invoice' : isVoid ? 'Voided document' : 'Quotation'} ·{' '}
+                {isCreditNote ? 'Credit Note' : isInvoice ? 'Invoice' : isVoid ? 'Voided document' : 'Quotation'} ·{' '}
                 <span className="font-mono">{docNumber}</span>
               </div>
               <div className="text-xs text-gray-500">

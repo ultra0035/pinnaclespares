@@ -1,10 +1,11 @@
 import React, { useState, useEffect, useCallback } from 'react';
-import { Search, Plus, Edit3, Wallet, X, Printer } from 'lucide-react';
+import { Search, Plus, Edit3, Wallet, X, Printer, Trash2 } from 'lucide-react';
 import { apiRequest } from '../lib/api';
 import { formatDateTime, formatRand } from '../lib/format';
 import { useAuth } from '../context/AuthContext';
 import type { Customer, LedgerEntry, SaleDetail } from '../types';
 import { ReceiptPrintModal } from './ReceiptPrintModal';
+import { DeleteConfirmModal } from './DeleteConfirmModal';
 
 interface CustomersViewProps {
   initialCustomerId?: number | null;
@@ -17,6 +18,7 @@ export function CustomersView({ initialCustomerId, onClearInitialCustomer }: Cus
   const [q, setQ] = useState('');
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
+  const [deleteTarget, setDeleteTarget] = useState<Customer | null>(null);
 
   const [selectedId, setSelectedId] = useState<number | null>(null);
   const [detail, setDetail] = useState<{
@@ -408,6 +410,16 @@ export function CustomersView({ initialCustomerId, onClearInitialCustomer }: Cus
                   <span>Record payment received</span>
                 </button>
               )}
+              {isManagerOrOwner && detail.customer.account_no !== 'WALKIN' && (
+                <button
+                  type="button"
+                  onClick={() => setDeleteTarget(detail.customer)}
+                  className="min-h-[40px] px-3 py-1.5 rounded-lg border border-red-200 bg-red-50 hover:bg-red-100 text-red-700 text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  <span>Delete customer</span>
+                </button>
+              )}
             </div>
 
             {/* Tabs */}
@@ -789,6 +801,22 @@ export function CustomersView({ initialCustomerId, onClearInitialCustomer }: Cus
       )}
 
       {printSale && <ReceiptPrintModal sale={printSale} onClose={() => setPrintSale(null)} />}
+
+      {deleteTarget && (
+        <DeleteConfirmModal
+          title="Delete Customer"
+          targetName={`${deleteTarget.account_no} · ${deleteTarget.name}`}
+          warningText="Permanently deletes this customer, their account ledger, and linked quotes/invoices."
+          endpoint={`/customers/${deleteTarget.id}`}
+          onClose={() => setDeleteTarget(null)}
+          onDeleted={async () => {
+            setDeleteTarget(null);
+            setSelectedId(null);
+            setDetail(null);
+            await loadCustomers();
+          }}
+        />
+      )}
     </div>
   );
 }
