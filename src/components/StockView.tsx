@@ -1608,7 +1608,19 @@ export function StockView({ initialItemId, onClearInitialItem, onCreatePOForItem
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-xs font-medium text-gray-700 mb-1">Super Group</label>
+                  <div className="flex items-center justify-between mb-1">
+                    <label className="block text-xs font-medium text-gray-700">Super Group</label>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setNewGroupSuperGroupId(formState.super_group_id || (superGroups[0]?.id ? String(superGroups[0].id) : ''));
+                        setShowCategoriesModal(true);
+                      }}
+                      className="text-[11px] font-medium text-[#0F766E] hover:underline cursor-pointer"
+                    >
+                      + New / Manage
+                    </button>
+                  </div>
                   <select
                     value={formState.super_group_id}
                     onChange={(e) => {
@@ -1633,7 +1645,19 @@ export function StockView({ initialItemId, onClearInitialItem, onCreatePOForItem
                   </select>
                 </div>
                 <div>
-                  <label className="block text-xs font-medium text-gray-700 mb-1">Group</label>
+                  <div className="flex items-center justify-between mb-1">
+                    <label className="block text-xs font-medium text-gray-700">Group</label>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setNewGroupSuperGroupId(formState.super_group_id || (superGroups[0]?.id ? String(superGroups[0].id) : ''));
+                        setShowCategoriesModal(true);
+                      }}
+                      className="text-[11px] font-medium text-[#0F766E] hover:underline cursor-pointer"
+                    >
+                      + New Group
+                    </button>
+                  </div>
                   <select
                     value={formState.group_id}
                     onChange={(e) => {
@@ -1905,7 +1929,7 @@ export function StockView({ initialItemId, onClearInitialItem, onCreatePOForItem
 
       {/* Manage Super Groups & Groups Modal */}
       {showCategoriesModal && (
-        <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4 overflow-y-auto">
+        <div className="fixed inset-0 z-[60] bg-black/50 flex items-center justify-center p-4 overflow-y-auto">
           <div className="bg-white rounded-xl border border-[#DDE3DC] w-full max-w-2xl p-6 my-8 space-y-5">
             <div className="flex items-center justify-between">
               <h3 className="text-base font-semibold text-gray-900">Super Groups &amp; Groups</h3>

@@ -210,37 +210,21 @@ export function ReportsView() {
             </div>
           </div>
 
-          {isOwner ? (
-            <div className="bg-white rounded-xl border border-[#DDE3DC] p-4">
-              <div className="text-[11px] font-medium text-gray-500">FIFO COGS &amp; GP</div>
-              <div className="mt-1 text-lg font-bold font-mono tabular-nums text-emerald-700">
-                {formatRand(overview.kpis.gross_profit)}
-              </div>
-              <div className="text-[11px] text-gray-500 mt-0.5 font-mono">
-                GP {formatPct(overview.kpis.gp_pct)} · COGS {formatRand(overview.kpis.fifo_cogs)}
-              </div>
+          <div className="bg-white rounded-xl border border-[#DDE3DC] p-4">
+            <div className="text-[11px] font-medium text-gray-500">Total Inventory Value</div>
+            <div className="mt-1 text-lg font-bold font-mono tabular-nums text-emerald-700">
+              {formatRand(overview.kpis.stock_value)}
             </div>
-          ) : (
-            <div className="bg-white rounded-xl border border-[#DDE3DC] p-4">
-              <div className="text-[11px] font-medium text-gray-500">Open Quotes</div>
-              <div className="mt-1 text-lg font-bold font-mono tabular-nums text-amber-700">
-                {formatRand(overview.kpis.open_quotes_value)}
-              </div>
-              <div className="text-[11px] text-gray-400 mt-0.5">
-                {overview.kpis.open_quotes_count} active quotes
-              </div>
-            </div>
-          )}
+            <div className="text-[11px] text-gray-400 mt-0.5">On-hand FIFO stock value</div>
+          </div>
 
           <div className="bg-white rounded-xl border border-[#DDE3DC] p-4">
-            <div className="text-[11px] font-medium text-gray-500">Low Stock &amp; Valuation</div>
-            <div className="mt-1 text-lg font-bold font-mono tabular-nums text-gray-900">
-              {overview.kpis.low_stock_count} low
+            <div className="text-[11px] font-medium text-gray-500">Open Quotes &amp; Low Stock</div>
+            <div className="mt-1 text-lg font-bold font-mono tabular-nums text-amber-700">
+              {formatRand(overview.kpis.open_quotes_value)}
             </div>
-            <div className="text-[11px] text-gray-400 mt-0.5 font-mono">
-              {isOwner && overview.kpis.stock_value !== null
-                ? `FIFO Val ${formatRand(overview.kpis.stock_value)}`
-                : `${overview.kpis.open_quotes_count} open quotes`}
+            <div className="text-[11px] text-gray-400 mt-0.5">
+              {overview.kpis.open_quotes_count} quotes · {overview.kpis.low_stock_count} low stock
             </div>
           </div>
 
@@ -256,7 +240,7 @@ export function ReportsView() {
 
       {tab === 'overview' && overview ? (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
-          {/* Daily Revenue vs FIFO COGS */}
+          {/* Daily Revenue Trend */}
           <div className="lg:col-span-7 bg-white rounded-xl border border-[#DDE3DC] p-5 space-y-4">
             <div className="flex items-center justify-between">
               <h2 className="text-sm font-semibold text-gray-900">Daily Revenue Trend</h2>
@@ -274,9 +258,7 @@ export function ReportsView() {
                         <span className="font-mono text-gray-700">{formatDate(d.day)}</span>
                         <span className="font-mono tabular-nums text-gray-900 font-semibold">
                           {formatRand(d.revenue)}
-                          {isOwner && d.cogs !== null && (
-                            <span className="ml-2 font-normal text-gray-500">· COGS {formatRand(d.cogs)}</span>
-                          )}
+                          <span className="ml-2 font-normal text-gray-500">· {d.sales_count} inv</span>
                         </span>
                       </div>
                       <div className="h-2.5 bg-gray-100 rounded-full overflow-hidden flex">

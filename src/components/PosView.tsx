@@ -55,6 +55,7 @@ export function PosView({ initialQuoteId, onClearInitialQuote }: PosViewProps) {
   const [selectedCustomer, setSelectedCustomer] = useState<Customer | null>(null);
   const [cart, setCart] = useState<CartLine[]>([]);
   const [customerOrderNo, setCustomerOrderNo] = useState('');
+  const [docTitle, setDocTitle] = useState('');
   const [notes, setNotes] = useState('');
 
   // Manual discount + PIN approval state
@@ -219,6 +220,7 @@ export function PosView({ initialQuoteId, onClearInitialQuote }: PosViewProps) {
     setCart([]);
     setActiveCartItemId(null);
     setCustomerOrderNo('');
+    setDocTitle('');
     setNotes('');
     setSaleDiscount(0);
     setApprovedPin('');
@@ -250,6 +252,7 @@ export function PosView({ initialQuoteId, onClearInitialQuote }: PosViewProps) {
         setActiveDocNo(s.doc_no);
         setLastSavedQuote(s);
         setCustomerOrderNo(s.customer_order_no || '');
+        setDocTitle(s.title || '');
         setNotes(s.notes || '');
         setSaleDiscount(s.sale_discount || 0);
         setDiscountApproverName(s.discount_approved_by_name);
@@ -458,6 +461,7 @@ export function PosView({ initialQuoteId, onClearInitialQuote }: PosViewProps) {
   const buildPayload = () => ({
     customer_id: selectedCustomer?.id,
     customer_order_no: customerOrderNo,
+    title: docTitle,
     notes,
     sale_discount: saleDiscount,
     manager_pin: approvedPin || undefined,
@@ -999,8 +1003,20 @@ export function PosView({ initialQuoteId, onClearInitialQuote }: PosViewProps) {
               </table>
             </div>
 
-            {/* Order no & notes */}
-            <div className="p-4 border-t border-gray-100 grid grid-cols-1 sm:grid-cols-2 gap-3 bg-gray-50/40">
+            {/* Title, Order no & notes */}
+            <div className="p-4 border-t border-gray-100 grid grid-cols-1 sm:grid-cols-3 gap-3 bg-gray-50/40">
+              <div>
+                <label className="block text-xs font-medium text-gray-500 mb-1">
+                  Quote / invoice name (optional)
+                </label>
+                <input
+                  type="text"
+                  value={docTitle}
+                  onChange={(e) => setDocTitle(e.target.value)}
+                  placeholder="e.g. Boxer 150 Front Service"
+                  className="w-full h-10 px-3 rounded-lg border border-gray-300 bg-white text-sm"
+                />
+              </div>
               <div>
                 <label className="block text-xs font-medium text-gray-500 mb-1">
                   Customer order no (optional)

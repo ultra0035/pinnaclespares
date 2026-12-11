@@ -131,6 +131,10 @@ export function ReceiptPrintModal({ sale: rawSale, refund, initialFormat, onClos
     const hasCustomerPctDiscount = sale.lines.some((l) => l.customer_discount_pct > 0);
     const totalPaid = roundMoney(sale.payments.reduce((acc, p) => acc + p.amount, 0));
     const hasAccountPayment = sale.payments.some((p) => p.method === 'account');
+    const totalRefunded = !isCreditNote
+      ? roundMoney((sale.refunds || []).reduce((acc, r) => acc + Number(r.total ?? 0), 0))
+      : 0;
+    const netAfterRefunds = roundMoney(sale.total - totalRefunded);
     return {
       grossSubtotal,
       totalUnits,
@@ -138,8 +142,10 @@ export function ReceiptPrintModal({ sale: rawSale, refund, initialFormat, onClos
       hasCustomerPctDiscount,
       totalPaid,
       hasAccountPayment,
+      totalRefunded,
+      netAfterRefunds,
     };
-  }, [sale]);
+  }, [sale, isCreditNote]);
 
   const modalContent = (
     <div
@@ -237,6 +243,9 @@ export function ReceiptPrintModal({ sale: rawSale, refund, initialFormat, onClos
                     <div className="font-mono text-[15px] font-bold tabular-nums text-black mt-1">
                       {docNumber}
                     </div>
+                    {sale.title && (
+                      <div className="text-[11px] font-semibold text-black mt-0.5">{sale.title}</div>
+                    )}
                     {sale.invoice_no && (
                       <div className="text-[10.5px] font-mono text-gray-700 mt-0.5">
                         Quote Ref: {sale.doc_no}
@@ -341,6 +350,11 @@ export function ReceiptPrintModal({ sale: rawSale, refund, initialFormat, onClos
                                 Std {formatRand(line.base_unit_price)} less {line.customer_discount_pct}% trade disc.
                               </div>
                             )}
+                            {!isCreditNote && Number(line.refunded_qty ?? 0) > 0 && (
+                              <div className="text-[10px] font-semibold text-red-700">
+                                Refunded: {formatQty(Number(line.refunded_qty))} of {formatQty(line.qty)}
+                              </div>
+                            )}
                           </td>
                           <td className="py-2 px-1.5 text-right font-mono tabular-nums whitespace-nowrap">
                             {formatQty(line.qty)}
@@ -405,10 +419,32 @@ export function ReceiptPrintModal({ sale: rawSale, refund, initialFormat, onClos
                       </div>
                     )}
 
-                    {sale.notes && (
-                      <div className="text-[11px] text-gray-800">
-                        <span className="font-bold text-black">Notes: </span>
-                        <span>{sale.notes}</span>
+                    {(sale.notes || (sale.comments && sale.comments.length > 0)) && (
+                      <div className="text-[11px] text-gray-800 space-y-1">
+                        {sale.notes && (
+                          <div>
+                            <span className="font-bold text-black">Notes: </span>
+                            <span>{sale.notes}</span>
+                          </div>
+                        )}
+                        {(sale.comments || []).map((c) => (
+                          <div key={c.id} className="text-[10.5px] text-gray-800">
+                            <span className="font-semibold text-black">{c.author_name}: </span>
+                            <span>{c.body}</span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+
+                    {summary.totalRefunded > 0 && (
+                      <div className="text-[10.5px] text-red-800 space-y-0.5 pt-1 border-t border-dashed border-gray-400">
+                        <div className="font-bold uppercase text-[10px]">Credit Notes / Refunds Applied</div>
+                        {(sale.refunds || []).map((r) => (
+                          <div key={r.id}>
+                            <span className="font-mono font-semibold">{r.credit_note_no}</span> · {r.reason} (-
+                            {formatRand(r.total)})
+                          </div>
+                        ))}
                       </div>
                     )}
                   </div>
@@ -442,6 +478,18 @@ export function ReceiptPrintModal({ sale: rawSale, refund, initialFormat, onClos
                         {formatRand(sale.total)}
                       </span>
                     </div>
+                    {summary.totalRefunded > 0 && (
+                      <>
+                        <div className="flex justify-between gap-2 text-red-700 font-medium">
+                          <span>Less Refunds</span>
+                          <span className="font-mono tabular-nums">-{formatRand(summary.totalRefunded)}</span>
+                        </div>
+                        <div className="flex justify-between items-baseline gap-2 border-b border-black pb-1 font-bold text-black">
+                          <span>NET TOTAL</span>
+                          <span className="font-mono tabular-nums">{formatRand(summary.netAfterRefunds)}</span>
+                        </div>
+                      </>
+                    )}
                     <div className="text-right text-[10.5px] text-gray-600 font-mono tabular-nums">
                       {sale.lines.length} {sale.lines.length === 1 ? 'line' : 'lines'} ·{' '}
                       {formatQty(summary.totalUnits)} {summary.totalUnits === 1 ? 'unit' : 'units'}
@@ -613,10 +661,27 @@ export function ReceiptPrintModal({ sale: rawSale, refund, initialFormat, onClos
                 </section>
               )}
 
-              {/* Notes */}
-              {sale.notes && (
-                <div className="py-1.5 border-b border-dashed border-black text-[10.5px] break-words">
-                  Note: {sale.notes}
+              {/* Notes & Comments */}
+              {(sale.notes || (sale.comments && sale.comments.length > 0)) && (
+                <div className="py-1.5 border-b border-dashed border-black text-[10.5px] break-words space-y-0.5">
+                  {sale.notes && <div>Note: {sale.notes}</div>}
+                  {(sale.comments || []).map((c) => (
+                    <div key={c.id}>
+                      {c.author_name}: {c.body}
+                    </div>
+                  ))}
+                </div>
+              )}
+              {summary.totalRefunded > 0 && (
+                <div className="py-1.5 border-b border-dashed border-black text-[10.5px] space-y-0.5">
+                  <div className="flex justify-between">
+                    <span>Refunded</span>
+                    <span>-{formatRand(summary.totalRefunded)}</span>
+                  </div>
+                  <div className="flex justify-between font-bold">
+                    <span>NET TOTAL</span>
+                    <span>{formatRand(summary.netAfterRefunds)}</span>
+                  </div>
                 </div>
               )}
 

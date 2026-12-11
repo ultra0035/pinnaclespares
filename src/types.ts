@@ -160,6 +160,7 @@ export interface SaleDetail {
   operator_id: number;
   operator_name: string;
   customer_order_no: string;
+  title?: string;
   notes: string;
   sale_discount: number;
   discount_total: number;
@@ -181,6 +182,7 @@ export interface SaleSummary {
   id: number;
   doc_no: string;
   invoice_no: string | null;
+  title?: string;
   status: 'quote' | 'completed' | 'void';
   customer_id: number;
   customer_name: string;
@@ -190,6 +192,7 @@ export interface SaleSummary {
   payment_methods: string | null;
   line_count: number;
   total: number;
+  refunded_total?: number;
   discount_total: number;
   customer_order_no: string;
   created_at: string;

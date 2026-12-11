@@ -399,6 +399,7 @@ async function getSaleDetail(saleId: number, role: UserRole) {
     operator_id: Number(sale.operator_id),
     operator_name: String(sale.operator_name),
     customer_order_no: String(sale.customer_order_no ?? ''),
+    title: String(sale.title ?? ''),
     notes: String(sale.notes ?? ''),
     sale_discount: Number(sale.sale_discount ?? 0),
     discount_total: Number(sale.discount_total ?? 0),
@@ -1951,34 +1952,60 @@ export function createApiRouter() {
         return;
       }
 
+      const openingBalRaw = req.body?.opening_balance;
+      const openingBal =
+        openingBalRaw !== undefined && openingBalRaw !== null && openingBalRaw !== ''
+          ? roundMoney(Number(openingBalRaw))
+          : 0;
+      if (!Number.isFinite(openingBal)) {
+        res.status(400).json({ error: 'Opening balance must be a valid number.' });
+        return;
+      }
+      if (openingBal !== 0 && req.user!.role === 'cashier') {
+        res.status(403).json({ error: 'Only managers or owners can set a customer opening balance.' });
+        return;
+      }
+
       const now = new Date().toISOString();
       try {
-        const created = await queryOne<Record<string, unknown>>(
-          `INSERT INTO customers (account_no, name, phone, email, address, notes, customer_type, discount_pct, account_enabled, credit_limit, active, created_at)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
-           RETURNING *`,
-          [
-            accountNo,
-            name,
-            String(req.body?.phone || '').trim(),
-            String(req.body?.email || '').trim(),
-            String(req.body?.address || '').trim(),
-            String(req.body?.notes || '').trim(),
-            validated.customerType,
-            validated.discountPct,
-            validated.accountEnabled,
-            validated.creditLimit,
-            validated.active,
-            now,
-          ]
-        );
+        const created = await withTransaction(async (client) => {
+          const row = await queryOne<Record<string, unknown>>(
+            `INSERT INTO customers (account_no, name, phone, email, address, notes, customer_type, discount_pct, account_enabled, credit_limit, active, created_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+             RETURNING *`,
+            [
+              accountNo,
+              name,
+              String(req.body?.phone || '').trim(),
+              String(req.body?.email || '').trim(),
+              String(req.body?.address || '').trim(),
+              String(req.body?.notes || '').trim(),
+              validated.customerType,
+              validated.discountPct,
+              openingBal !== 0 ? true : validated.accountEnabled,
+              validated.creditLimit,
+              validated.active,
+              now,
+            ],
+            client
+          );
+
+          if (openingBal !== 0 && row) {
+            await client.query(
+              `INSERT INTO account_ledger (customer_id, entry_type, amount, note, created_by, created_at)
+               VALUES ($1, 'opening', $2, $3, $4, $5)`,
+              [Number(row.id), openingBal, 'Opening balance', req.user!.id, now]
+            );
+          }
+          return row;
+        });
         res.status(201).json({
           customer: {
             ...created,
             account_enabled: Boolean(created?.account_enabled),
             active: Boolean(created?.active),
             created_at: toIsoString(created?.created_at),
-            balance: 0,
+            balance: openingBal,
           },
         });
       } catch (err: unknown) {
@@ -2288,12 +2315,13 @@ export function createApiRouter() {
       const rows = (
         await query<Record<string, unknown>>(
           `SELECT s.id, s.doc_no, s.invoice_no, s.status, s.customer_id, s.total, s.discount_total,
-                  s.created_at, s.completed_at, s.voided_at, s.customer_order_no,
+                  s.created_at, s.completed_at, s.voided_at, s.customer_order_no, s.title,
                   c.name AS customer_name, c.account_no AS customer_account_no,
                   u.name AS operator_name,
                   ap.name AS discount_approved_by_name,
                   (SELECT STRING_AGG(DISTINCT p.method, ',') FROM payments p WHERE p.sale_id = s.id) AS payment_methods,
-                  (SELECT COUNT(*) FROM sale_lines sl WHERE sl.sale_id = s.id) AS line_count
+                  (SELECT COUNT(*) FROM sale_lines sl WHERE sl.sale_id = s.id) AS line_count,
+                  COALESCE((SELECT SUM(r.total_amount) FROM refunds r WHERE r.sale_id = s.id), 0) AS refunded_total
            FROM sales s
            JOIN customers c ON c.id = s.customer_id
            JOIN users u ON u.id = s.operator_id
@@ -2306,6 +2334,8 @@ export function createApiRouter() {
         .map(
           (s): Record<string, unknown> => ({
             ...s,
+            title: String(s.title ?? ''),
+            refunded_total: roundMoney(Number(s.refunded_total ?? 0)),
             created_at: toIsoString(s.created_at),
             completed_at: toIsoStringOrNull(s.completed_at),
             voided_at: toIsoStringOrNull(s.voided_at),
@@ -2321,6 +2351,7 @@ export function createApiRouter() {
             const hay = [
               s.doc_no,
               s.invoice_no,
+              s.title,
               s.customer_name,
               s.customer_account_no,
               s.operator_name,
@@ -2349,6 +2380,21 @@ export function createApiRouter() {
     })
   );
 
+  router.patch(
+    '/sales/:id/title',
+    asyncHandler(async (req: AuthedRequest, res) => {
+      const saleId = Number(req.params.id);
+      const title = String(req.body?.title ?? '').trim();
+      const existing = await queryOne<{ id: number }>('SELECT id FROM sales WHERE id = $1', [saleId]);
+      if (!existing) {
+        res.status(404).json({ error: 'Quote or invoice not found.' });
+        return;
+      }
+      await query('UPDATE sales SET title = $1 WHERE id = $2', [title, saleId]);
+      res.json({ ok: true, title, sale: await getSaleDetail(saleId, req.user!.role) });
+    })
+  );
+
   // Create quote
   router.post(
     '/sales',
@@ -2372,14 +2418,15 @@ export function createApiRouter() {
 
           const docNo = await nextDocNumber(client, 'QUOTE');
           const inserted = await client.query<{ id: number }>(
-            `INSERT INTO sales (doc_no, status, invoice_no, customer_id, operator_id, customer_order_no, notes, sale_discount, discount_total, discount_approved_by, total, created_at)
-             VALUES ($1, 'quote', NULL, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+            `INSERT INTO sales (doc_no, status, invoice_no, customer_id, operator_id, customer_order_no, title, notes, sale_discount, discount_total, discount_approved_by, total, created_at)
+             VALUES ($1, 'quote', NULL, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
              RETURNING id`,
             [
               docNo,
               evaluated.customer.id,
               req.user!.id,
               String(req.body?.customer_order_no || '').trim(),
+              String(req.body?.title || '').trim(),
               String(req.body?.notes || '').trim(),
               evaluated.saleDiscount,
               evaluated.discountTotal,
@@ -2462,12 +2509,13 @@ export function createApiRouter() {
 
           await client.query(
             `UPDATE sales
-             SET customer_id = $1, customer_order_no = $2, notes = $3, sale_discount = $4,
-                 discount_total = $5, discount_approved_by = $6, total = $7
-             WHERE id = $8`,
+             SET customer_id = $1, customer_order_no = $2, title = $3, notes = $4, sale_discount = $5,
+                 discount_total = $6, discount_approved_by = $7, total = $8
+             WHERE id = $9`,
             [
               evaluated.customer.id,
               String(req.body?.customer_order_no || '').trim(),
+              String(req.body?.title || '').trim(),
               String(req.body?.notes || '').trim(),
               evaluated.saleDiscount,
               evaluated.discountTotal,
@@ -2589,14 +2637,15 @@ export function createApiRouter() {
           if (saleId === 0) {
             const docNo = await nextDocNumber(client, 'QUOTE');
             const inserted = await client.query<{ id: number }>(
-              `INSERT INTO sales (doc_no, status, invoice_no, customer_id, operator_id, customer_order_no, notes, sale_discount, discount_total, discount_approved_by, total, created_at)
-               VALUES ($1, 'quote', NULL, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+              `INSERT INTO sales (doc_no, status, invoice_no, customer_id, operator_id, customer_order_no, title, notes, sale_discount, discount_total, discount_approved_by, total, created_at)
+               VALUES ($1, 'quote', NULL, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
                RETURNING id`,
               [
                 docNo,
                 evaluated.customer.id,
                 req.user!.id,
                 String(req.body?.customer_order_no || '').trim(),
+                String(req.body?.title || '').trim(),
                 String(req.body?.notes || '').trim(),
                 evaluated.saleDiscount,
                 evaluated.discountTotal,
@@ -2657,14 +2706,16 @@ export function createApiRouter() {
             `UPDATE sales
              SET status = 'completed', invoice_no = $1, customer_id = $2,
                  customer_order_no = COALESCE($3, customer_order_no),
-                 notes = COALESCE($4, notes),
-                 sale_discount = $5, discount_total = $6, discount_approved_by = $7,
-                 total = $8, completed_at = $9
-             WHERE id = $10`,
+                 title = COALESCE($4, title),
+                 notes = COALESCE($5, notes),
+                 sale_discount = $6, discount_total = $7, discount_approved_by = $8,
+                 total = $9, completed_at = $10
+             WHERE id = $11`,
             [
               invoiceNo,
               evaluated.customer.id,
               req.body?.customer_order_no !== undefined ? String(req.body.customer_order_no).trim() : null,
+              req.body?.title !== undefined ? String(req.body.title).trim() : null,
               req.body?.notes !== undefined ? String(req.body.notes).trim() : null,
               evaluated.saleDiscount,
               evaluated.discountTotal,
@@ -3867,7 +3918,7 @@ export function createApiRouter() {
           open_quotes_count: Number(openQuotes.count),
           open_quotes_value: roundMoney(Number(openQuotes.total)),
           low_stock_count: Number(lowStockRow.low_stock_count),
-          stock_value: showCost ? roundMoney(Number(lowStockRow.stock_value)) : null,
+          stock_value: roundMoney(Number(lowStockRow.stock_value)),
           receivables_balance: roundMoney(Number(receivablesRow.receivables)),
         },
         daily_trend: dailyTrend,

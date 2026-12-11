@@ -6,7 +6,7 @@ import {
   Trash2,
   Eye,
   Ban,
-  Calculator,
+  Printer,
   Upload,
   FileText,
   ExternalLink,
@@ -15,9 +15,9 @@ import { apiRequest, apiUpload } from '../lib/api';
 import { formatDate, formatDateTime, formatQty, formatRand, roundMoney, todayISO } from '../lib/format';
 import { useAuth } from '../context/AuthContext';
 import type { StockItem, Supplier } from '../types';
-import { AvgCostTestPanel } from './AvgCostTestPanel';
 import { DeleteConfirmModal } from './DeleteConfirmModal';
-import type { AvgCostTraceStep } from './AvgCostTestPanel';
+import { PurchasingPrintModal } from './PurchasingPrintModal';
+import type { PurchasingPrintDoc } from './PurchasingPrintModal';
 
 interface PORow {
   id: number;
@@ -102,7 +102,7 @@ interface GRVPostResponse {
     on_hand: number;
     avg_cost: number;
     last_cost: number;
-    step: AvgCostTraceStep;
+    step: { formula_display: string };
   }>;
 }
 
@@ -112,13 +112,14 @@ interface PurchasingViewProps {
 }
 
 export function PurchasingView({ prefillItem, onClearPrefill }: PurchasingViewProps) {
-  const { isManagerOrOwner, isOwner } = useAuth();
-  const [tab, setTab] = useState<'pos' | 'grvs' | 'avg_test'>('pos');
+  const { isManagerOrOwner } = useAuth();
+  const [tab, setTab] = useState<'pos' | 'grvs'>('pos');
   const [orders, setOrders] = useState<PORow[]>([]);
   const [grvs, setGrvs] = useState<GRVRow[]>([]);
   const [suppliers, setSuppliers] = useState<Supplier[]>([]);
   const [items, setItems] = useState<StockItem[]>([]);
   const [loading, setLoading] = useState(true);
+  const [printDoc, setPrintDoc] = useState<PurchasingPrintDoc | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<{
     title: string;
     targetName: string;
@@ -195,12 +196,6 @@ export function PurchasingView({ prefillItem, onClearPrefill }: PurchasingViewPr
     if (!isManagerOrOwner) return;
     loadAll();
   }, [loadAll, isManagerOrOwner]);
-
-  useEffect(() => {
-    if (!isOwner && tab === 'avg_test') {
-      setTab('pos');
-    }
-  }, [isOwner, tab]);
 
   useEffect(() => {
     if (prefillItem) {
@@ -619,18 +614,6 @@ export function PurchasingView({ prefillItem, onClearPrefill }: PurchasingViewPr
         >
           Goods Received ({grvs.length})
         </button>
-        {isOwner && (
-          <button
-            type="button"
-            onClick={() => setTab('avg_test')}
-            className={`px-4 py-2 text-sm font-medium rounded-lg flex items-center gap-1.5 cursor-pointer ${
-              tab === 'avg_test' ? 'bg-[#10241E] text-white' : 'text-gray-600 hover:text-gray-900'
-            }`}
-          >
-            <Calculator className="w-3.5 h-3.5" />
-            <span>Avg Cost Test (Owner)</span>
-          </button>
-        )}
       </div>
 
       {tab === 'pos' ? (
@@ -850,9 +833,7 @@ export function PurchasingView({ prefillItem, onClearPrefill }: PurchasingViewPr
             </table>
           </div>
         </div>
-      ) : (
-        isOwner && <AvgCostTestPanel items={items} />
-      )}
+      ) : null}
 
       {/* PO Detail Modal */}
       {poDetail && (
@@ -986,6 +967,28 @@ export function PurchasingView({ prefillItem, onClearPrefill }: PurchasingViewPr
                 )}
               </div>
               <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() =>
+                    setPrintDoc({
+                      kind: 'po',
+                      po_no: poDetail.purchase_order.po_no,
+                      status: poDetail.purchase_order.status,
+                      supplier_name: poDetail.purchase_order.supplier_name,
+                      supplier_code: poDetail.purchase_order.supplier_code,
+                      order_date: poDetail.purchase_order.order_date,
+                      delivery_date: poDetail.purchase_order.delivery_date,
+                      notes: poDetail.purchase_order.notes || '',
+                      created_by_name: poDetail.purchase_order.created_by_name || '',
+                      total_cost: poDetail.purchase_order.total_cost,
+                      lines: poDetail.lines,
+                    })
+                  }
+                  className="min-h-[42px] px-4 rounded-lg border border-gray-300 bg-white hover:bg-gray-50 text-sm font-medium text-gray-800 inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Printer className="w-4 h-4 text-[#0F766E]" />
+                  <span>Print PO</span>
+                </button>
                 <button
                   type="button"
                   onClick={() => setPoDetail(null)}
@@ -1136,13 +1139,37 @@ export function PurchasingView({ prefillItem, onClearPrefill }: PurchasingViewPr
               <div className="text-sm font-semibold text-gray-900">
                 Total GRV cost: <span className="font-mono">{formatRand(grvDetail.grv.total_cost)}</span>
               </div>
-              <button
-                type="button"
-                onClick={() => setGrvDetail(null)}
-                className="min-h-[42px] px-4 rounded-lg border border-gray-300 text-sm font-medium text-gray-700 cursor-pointer"
-              >
-                Close
-              </button>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() =>
+                    setPrintDoc({
+                      kind: 'grv',
+                      grv_no: grvDetail.grv.grv_no,
+                      po_no: grvDetail.grv.po_no,
+                      supplier_name: grvDetail.grv.supplier_name,
+                      supplier_code: grvDetail.grv.supplier_code,
+                      supplier_invoice_no: grvDetail.grv.supplier_invoice_no,
+                      received_at: grvDetail.grv.received_at,
+                      received_by_name: grvDetail.grv.received_by_name || '',
+                      notes: grvDetail.grv.notes || '',
+                      total_cost: grvDetail.grv.total_cost,
+                      lines: grvDetail.lines,
+                    })
+                  }
+                  className="min-h-[42px] px-4 rounded-lg border border-gray-300 bg-white hover:bg-gray-50 text-sm font-medium text-gray-800 inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Printer className="w-4 h-4 text-[#0F766E]" />
+                  <span>Print GRV</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setGrvDetail(null)}
+                  className="min-h-[42px] px-4 rounded-lg border border-gray-300 text-sm font-medium text-gray-700 cursor-pointer"
+                >
+                  Close
+                </button>
+              </div>
             </div>
           </div>
         </div>
@@ -1617,6 +1644,8 @@ export function PurchasingView({ prefillItem, onClearPrefill }: PurchasingViewPr
           </div>
         </div>
       )}
+      {printDoc && <PurchasingPrintModal doc={printDoc} onClose={() => setPrintDoc(null)} />}
+
       {deleteTarget && (
         <DeleteConfirmModal
           title={deleteTarget.title}

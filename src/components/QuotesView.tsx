@@ -34,6 +34,8 @@ export function QuotesView({ onOpenQuoteInPos, onNewQuote }: QuotesViewProps) {
 
   // Detail + Comments drawer
   const [detailSale, setDetailSale] = useState<SaleDetail | null>(null);
+  const [editTitle, setEditTitle] = useState('');
+  const [savingTitle, setSavingTitle] = useState(false);
   const [commentBody, setCommentBody] = useState('');
   const [postingComment, setPostingComment] = useState(false);
 
@@ -105,9 +107,29 @@ export function QuotesView({ onOpenQuoteInPos, onNewQuote }: QuotesViewProps) {
     try {
       const res = await apiRequest<{ sale: SaleDetail }>(`/sales/${saleId}`);
       setDetailSale(res.sale);
+      setEditTitle(res.sale.title || '');
       setCommentBody('');
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Could not load document details.');
+    }
+  };
+
+  const handleSaveTitle = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!detailSale) return;
+    setSavingTitle(true);
+    setError('');
+    try {
+      const res = await apiRequest<{ sale: SaleDetail }>(`/sales/${detailSale.id}/title`, {
+        method: 'PATCH',
+        body: { title: editTitle.trim() },
+      });
+      setDetailSale(res.sale);
+      await loadSales(true);
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Could not update quote/invoice name.');
+    } finally {
+      setSavingTitle(false);
     }
   };
 
@@ -343,10 +365,14 @@ export function QuotesView({ onOpenQuoteInPos, onNewQuote }: QuotesViewProps) {
                   </td>
                 </tr>
               ) : (
-                sales.map((s) => (
+                sales.map((s) => {
+                  const refunded = Number(s.refunded_total ?? 0);
+                  const netTotal = roundMoney(s.total - refunded);
+                  return (
                   <tr key={s.id} className="hover:bg-[#F4F6F3]/60">
                     <td className="py-3 px-4 font-mono text-xs whitespace-nowrap">
                       <div className="font-semibold text-gray-900">{s.invoice_no || s.doc_no}</div>
+                      {s.title && <div className="font-sans text-[11px] font-medium text-[#0F766E]">{s.title}</div>}
                       {s.invoice_no && <div className="text-[11px] text-gray-400">{s.doc_no}</div>}
                     </td>
                     <td className="py-3 px-4 text-xs text-gray-600 tabular-nums whitespace-nowrap">
@@ -369,12 +395,22 @@ export function QuotesView({ onOpenQuoteInPos, onNewQuote }: QuotesViewProps) {
                       >
                         {s.status}
                       </span>
+                      {refunded > 0 && (
+                        <div className="text-[10px] font-semibold text-amber-700 mt-0.5">
+                          {netTotal <= 0 ? 'Fully Refunded' : `Refunded ${formatRand(refunded)}`}
+                        </div>
+                      )}
                     </td>
                     <td className="py-3 px-4 text-xs text-gray-600 uppercase">
                       {s.payment_methods || '—'}
                     </td>
                     <td className="py-3 px-4 text-right font-mono tabular-nums font-semibold text-gray-900 whitespace-nowrap">
-                      {formatRand(s.total)}
+                      <div>{formatRand(s.total)}</div>
+                      {refunded > 0 && (
+                        <div className="text-[11px] font-medium text-emerald-700">
+                          Net {formatRand(netTotal)}
+                        </div>
+                      )}
                     </td>
                     <td className="py-3 px-4 text-right whitespace-nowrap">
                       <div className="inline-flex items-center gap-1.5">
@@ -453,7 +489,8 @@ export function QuotesView({ onOpenQuoteInPos, onNewQuote }: QuotesViewProps) {
                       </div>
                     </td>
                   </tr>
-                ))
+                  );
+                })
               )}
             </tbody>
           </table>
@@ -482,6 +519,28 @@ export function QuotesView({ onOpenQuoteInPos, onNewQuote }: QuotesViewProps) {
                 <X className="w-5 h-5" />
               </button>
             </div>
+
+            <form onSubmit={handleSaveTitle} className="flex gap-2 items-end">
+              <div className="flex-1">
+                <label className="block text-[11px] font-medium text-gray-600 mb-1">
+                  Quote / Invoice Name
+                </label>
+                <input
+                  type="text"
+                  value={editTitle}
+                  onChange={(e) => setEditTitle(e.target.value)}
+                  placeholder="e.g. Boxer 150 Front Rebuild"
+                  className="w-full h-9 px-3 rounded-lg border border-gray-300 text-xs"
+                />
+              </div>
+              <button
+                type="submit"
+                disabled={savingTitle}
+                className="h-9 px-3.5 rounded-lg border border-gray-300 bg-white hover:bg-gray-50 text-xs font-medium text-gray-800 cursor-pointer disabled:opacity-50"
+              >
+                {savingTitle ? 'Saving...' : 'Save name'}
+              </button>
+            </form>
 
             {detailSale.notes && (
               <div className="p-3 rounded-lg bg-[#F4F6F3] text-xs text-gray-700">

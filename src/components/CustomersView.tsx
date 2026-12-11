@@ -50,6 +50,7 @@ export function CustomersView({ initialCustomerId, onClearInitialCustomer }: Cus
     discount_pct: '0',
     account_enabled: false,
     credit_limit: '',
+    opening_balance: '',
     active: true,
   });
 
@@ -129,6 +130,7 @@ export function CustomersView({ initialCustomerId, onClearInitialCustomer }: Cus
       discount_pct: '0',
       account_enabled: false,
       credit_limit: '',
+      opening_balance: '',
       active: true,
     });
     setShowForm(true);
@@ -147,6 +149,7 @@ export function CustomersView({ initialCustomerId, onClearInitialCustomer }: Cus
       discount_pct: String(c.discount_pct),
       account_enabled: c.account_enabled,
       credit_limit: c.credit_limit !== null ? String(c.credit_limit) : '',
+      opening_balance: '',
       active: c.active,
     });
     setShowForm(true);
@@ -171,6 +174,9 @@ export function CustomersView({ initialCustomerId, onClearInitialCustomer }: Cus
         payload.account_enabled = form.account_enabled;
         payload.credit_limit = form.credit_limit !== '' ? Number(form.credit_limit) : null;
         payload.active = form.active;
+        if (!editingCustomer && form.opening_balance !== '') {
+          payload.opening_balance = Number(form.opening_balance);
+        }
       }
 
       if (editingCustomer) {
@@ -677,6 +683,21 @@ export function CustomersView({ initialCustomerId, onClearInitialCustomer }: Cus
                       />
                     </div>
                   </div>
+                  {!editingCustomer && (
+                    <div>
+                      <label className="block text-xs font-medium text-gray-700 mb-1">
+                        Opening Account Balance (R, optional — e.g. 3000)
+                      </label>
+                      <input
+                        type="number"
+                        step="0.01"
+                        value={form.opening_balance}
+                        onChange={(e) => setForm({ ...form, opening_balance: e.target.value })}
+                        placeholder="0.00"
+                        className="w-full h-11 px-3 rounded-lg border border-gray-300 font-mono text-sm"
+                      />
+                    </div>
+                  )}
                   <div className="flex flex-wrap gap-6">
                     <label className="inline-flex items-center gap-2 text-sm text-gray-800 cursor-pointer">
                       <input
