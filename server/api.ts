@@ -663,8 +663,12 @@ export function createApiRouter() {
     '/super-groups',
     asyncHandler(async (_req, res) => {
       const sgs = (
-        await query<{ id: number; name: string; created_at: Date | string }>(
-          'SELECT id, name, created_at FROM super_groups ORDER BY name ASC'
+        await query<{ id: number; name: string; item_count: number; created_at: Date | string }>(
+          `SELECT sg.id, sg.name, sg.created_at, COUNT(i.id)::int AS item_count
+           FROM super_groups sg
+           LEFT JOIN items i ON i.super_group_id = sg.id
+           GROUP BY sg.id
+           ORDER BY sg.name ASC`
         )
       ).rows;
       const grps = (
@@ -682,6 +686,7 @@ export function createApiRouter() {
         super_groups: sgs.map((sg) => ({
           id: Number(sg.id),
           name: String(sg.name),
+          item_count: Number(sg.item_count ?? 0),
           groups: bySg.get(Number(sg.id)) || [],
         })),
       });
@@ -2745,8 +2750,8 @@ export function createApiRouter() {
 
           if (existingSale) {
             await client.query(
-              `INSERT INTO sale_comments (sale_id, author_id, body, created_at)
-               SELECT $1, author_id, body, created_at FROM sale_comments WHERE sale_id = $2`,
+              `INSERT INTO sale_comments (sale_id, user_id, author_name, comment, created_at)
+               SELECT $1, user_id, author_name, comment, created_at FROM sale_comments WHERE sale_id = $2`,
               [saleId, existingSale.id]
             );
             await client.query(
@@ -4593,7 +4598,7 @@ export function createApiRouter() {
         await client.query('UPDATE grvs SET received_by = $1 WHERE received_by = $2', [req.user!.id, id]);
         await client.query('UPDATE sale_comments SET user_id = $1 WHERE user_id = $2', [req.user!.id, id]);
         await client.query('UPDATE refunds SET processed_by = $1 WHERE processed_by = $2', [req.user!.id, id]);
-        await client.query('UPDATE stock_layers SET created_by = NULL WHERE created_by = $1', [id]);
+        await client.query('UPDATE stock_layers SET updated_by = NULL WHERE updated_by = $1', [id]);
         await client.query('DELETE FROM users WHERE id = $1', [id]);
       });
       res.json({ ok: true });

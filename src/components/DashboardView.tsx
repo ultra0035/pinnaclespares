@@ -248,15 +248,23 @@ export function DashboardView({
                           <td className="py-3 px-4 text-gray-600">{q.operator_name}</td>
                           <td className="py-3 px-4">
                             <span
-                              className={`text-xs font-medium capitalize ${
+                              className={`text-xs font-medium ${
                                 q.status === 'completed'
                                   ? 'text-emerald-700'
-                                  : q.status === 'void'
-                                    ? 'text-red-700'
-                                    : 'text-amber-700'
+                                  : q.status === 'quote_completed'
+                                    ? 'text-[#0F766E]'
+                                    : q.status === 'void'
+                                      ? 'text-red-700'
+                                      : 'text-amber-700'
                               }`}
                             >
-                              {q.status}
+                              {q.status === 'completed'
+                                ? 'Completed Sale'
+                                : q.status === 'quote_completed'
+                                  ? 'Completed Quote'
+                                  : q.status === 'void'
+                                    ? 'Void'
+                                    : 'Open Quote'}
                             </span>
                           </td>
                           <td className="py-3 px-4 text-right font-mono tabular-nums font-medium text-gray-900 whitespace-nowrap">

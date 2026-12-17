@@ -528,7 +528,15 @@ export function CustomersView({ initialCustomerId, onClearInitialCustomer }: Cus
                           <td className="py-2.5 px-3 text-gray-600 tabular-nums">
                             {formatDateTime(s.created_at)}
                           </td>
-                          <td className="py-2.5 px-3 capitalize font-medium text-gray-700">{s.status}</td>
+                          <td className="py-2.5 px-3 font-medium text-gray-700">
+                            {s.status === 'completed'
+                              ? 'Completed Sale'
+                              : s.status === 'quote_completed'
+                                ? 'Completed Quote'
+                                : s.status === 'void'
+                                  ? 'Void'
+                                  : 'Open Quote'}
+                          </td>
                           <td className="py-2.5 px-3 text-right font-mono tabular-nums font-semibold text-gray-900">
                             {formatRand(s.total)}
                           </td>

@@ -23,7 +23,7 @@ export interface SalesLiveRow {
   id: number;
   doc_no: string;
   invoice_no: string | null;
-  status: 'quote' | 'completed' | 'void';
+  status: 'quote' | 'quote_completed' | 'completed' | 'void';
   customer_id: number;
   operator_id: number;
   total: number;
