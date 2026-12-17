@@ -32,6 +32,7 @@ interface CartLine {
   price_tiers: Array<{ min_qty: number; unit_price: number }>;
   on_hand: number;
   line_discount: number;
+  line_discount_pct: number;
 }
 
 interface PosViewProps {
@@ -277,6 +278,11 @@ export function PosView({ initialQuoteId, onClearInitialQuote }: PosViewProps) {
         setCart(
           s.lines.map((l) => {
             const meta = itemMap.get(l.item_id);
+            const grossAfterCust = roundMoney(l.unit_price * l.qty);
+            const pct =
+              grossAfterCust > 0 && l.line_discount > 0
+                ? Math.min(100, roundMoney((l.line_discount / grossAfterCust) * 100))
+                : 0;
             return {
               item_id: l.item_id,
               plu: l.plu,
@@ -288,6 +294,7 @@ export function PosView({ initialQuoteId, onClearInitialQuote }: PosViewProps) {
               price_tiers: meta?.price_tiers ?? [],
               on_hand: meta?.on_hand ?? l.on_hand,
               line_discount: l.line_discount || 0,
+              line_discount_pct: pct,
             };
           })
         );
@@ -351,6 +358,7 @@ export function PosView({ initialQuoteId, onClearInitialQuote }: PosViewProps) {
           price_tiers: item.price_tiers,
           on_hand: item.on_hand,
           line_discount: 0,
+          line_discount_pct: 0,
         },
       ];
     });
@@ -389,12 +397,18 @@ export function PosView({ initialQuoteId, onClearInitialQuote }: PosViewProps) {
       const baseUnitPrice = computeItemUnitPrice(l, l.qty);
       const effectiveUnitPrice = roundMoney(baseUnitPrice * (1 - customerDiscPct / 100));
       const grossBase = roundMoney(baseUnitPrice * l.qty);
-      const lineTotal = roundMoney(Math.max(0, effectiveUnitPrice * l.qty - (l.line_discount || 0)));
+      const grossAfterCust = roundMoney(effectiveUnitPrice * l.qty);
+      const lineDiscount =
+        l.line_discount_pct > 0
+          ? roundMoney(grossAfterCust * (l.line_discount_pct / 100))
+          : roundMoney(l.line_discount || 0);
+      const lineTotal = roundMoney(Math.max(0, grossAfterCust - lineDiscount));
       return {
         ...l,
         baseUnitPrice,
         effectiveUnitPrice,
         grossBase,
+        lineDiscount,
         lineTotal,
         oversold: l.qty > l.on_hand,
       };
@@ -465,10 +479,10 @@ export function PosView({ initialQuoteId, onClearInitialQuote }: PosViewProps) {
     notes,
     sale_discount: saleDiscount,
     manager_pin: approvedPin || undefined,
-    lines: cart.map((l) => ({
+    lines: computedLines.map((l) => ({
       item_id: l.item_id,
       qty: l.qty,
-      line_discount: l.line_discount || 0,
+      line_discount: l.lineDiscount,
     })),
   });
 
@@ -849,7 +863,7 @@ export function PosView({ initialQuoteId, onClearInitialQuote }: PosViewProps) {
                     <th className="py-2.5 px-2 font-medium text-center">Qty</th>
                     <th className="py-2.5 px-3 font-medium text-right">Price</th>
                     {canEditManualDiscount && (
-                      <th className="py-2.5 px-2 font-medium text-right">Line disc</th>
+                      <th className="py-2.5 px-2 font-medium text-right">Line disc %</th>
                     )}
                     <th className="py-2.5 px-3 font-medium text-right">Line total</th>
                     <th className="py-2.5 px-2 w-10" />
@@ -939,22 +953,34 @@ export function PosView({ initialQuoteId, onClearInitialQuote }: PosViewProps) {
                           </td>
                           {canEditManualDiscount && (
                             <td className="py-3 px-2 text-right">
-                              <input
-                                type="number"
-                                min="0"
-                                step="0.01"
-                                value={line.line_discount || ''}
-                                placeholder="0.00"
-                                onChange={(e) => {
-                                  const val = Math.max(0, parseFloat(e.target.value) || 0);
-                                  setCart((prev) =>
-                                    prev.map((l) =>
-                                      l.item_id === line.item_id ? { ...l, line_discount: roundMoney(val) } : l
-                                    )
-                                  );
-                                }}
-                                className="w-20 h-9 px-2 text-right font-mono tabular-nums rounded-md border border-gray-300 bg-white text-xs"
-                              />
+                              <div className="inline-flex items-center relative">
+                                <input
+                                  type="number"
+                                  min="0"
+                                  max="100"
+                                  step="0.5"
+                                  value={line.line_discount_pct || ''}
+                                  placeholder="0"
+                                  onChange={(e) => {
+                                    const raw = parseFloat(e.target.value);
+                                    const pct = Number.isFinite(raw) ? Math.min(100, Math.max(0, raw)) : 0;
+                                    setCart((prev) =>
+                                      prev.map((l) =>
+                                        l.item_id === line.item_id
+                                          ? { ...l, line_discount_pct: pct, line_discount: 0 }
+                                          : l
+                                      )
+                                    );
+                                  }}
+                                  className="w-20 h-9 pl-2 pr-6 text-right font-mono tabular-nums rounded-md border border-gray-300 bg-white text-xs"
+                                />
+                                <span className="absolute right-2 text-[11px] text-gray-400 pointer-events-none">%</span>
+                              </div>
+                              {line.lineDiscount > 0 && (
+                                <div className="text-[11px] text-gray-500 font-mono tabular-nums mt-0.5">
+                                  -{formatRand(line.lineDiscount)}
+                                </div>
+                              )}
                             </td>
                           )}
                           <td className="py-3 px-3 text-right font-mono tabular-nums font-semibold text-gray-900 whitespace-nowrap">
@@ -1195,7 +1221,7 @@ export function PosView({ initialQuoteId, onClearInitialQuote }: PosViewProps) {
               <div className="flex justify-between text-sm text-[#0F766E]">
                 <span>Customer discount ({customerDiscPct}%)</span>
                 <span className="font-mono tabular-nums">
-                  -{formatRand(roundMoney(grossBeforeDiscounts - linesSubtotal - cart.reduce((a, l) => a + (l.line_discount || 0), 0)))}
+                  -{formatRand(roundMoney(grossBeforeDiscounts - linesSubtotal - computedLines.reduce((a, l) => a + l.lineDiscount, 0)))}
                 </span>
               </div>
             )}
