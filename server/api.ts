@@ -233,7 +233,8 @@ async function getSaleDetail(saleId: number, role: UserRole) {
             c.credit_limit AS customer_credit_limit,
             op.name AS operator_name,
             ap.name AS discount_approved_by_name,
-            vb.name AS voided_by_name
+            vb.name AS voided_by_name,
+            (SELECT inv.invoice_no FROM sales inv WHERE inv.id = s.converted_to_sale_id) AS converted_invoice_no
      FROM sales s
      JOIN customers c ON c.id = s.customer_id
      JOIN users op ON op.id = s.operator_id
@@ -408,6 +409,10 @@ async function getSaleDetail(saleId: number, role: UserRole) {
     voided_by_name: sale.voided_by_name ? String(sale.voided_by_name) : null,
     void_reason: sale.void_reason ? String(sale.void_reason) : null,
     total: Number(sale.total ?? 0),
+    converted_to_sale_id: sale.converted_to_sale_id ? Number(sale.converted_to_sale_id) : null,
+    converted_invoice_no: sale.converted_invoice_no ? String(sale.converted_invoice_no) : null,
+    source_quote_id: sale.source_quote_id ? Number(sale.source_quote_id) : null,
+    source_quote_no: sale.source_quote_no ? String(sale.source_quote_no) : null,
     created_at: toIsoString(sale.created_at),
     completed_at: toIsoStringOrNull(sale.completed_at),
     voided_at: toIsoStringOrNull(sale.voided_at),
@@ -2316,6 +2321,8 @@ export function createApiRouter() {
         await query<Record<string, unknown>>(
           `SELECT s.id, s.doc_no, s.invoice_no, s.status, s.customer_id, s.total, s.discount_total,
                   s.created_at, s.completed_at, s.voided_at, s.customer_order_no, s.title,
+                  s.converted_to_sale_id, s.source_quote_id, s.source_quote_no,
+                  (SELECT inv.invoice_no FROM sales inv WHERE inv.id = s.converted_to_sale_id) AS converted_invoice_no,
                   c.name AS customer_name, c.account_no AS customer_account_no,
                   u.name AS operator_name,
                   ap.name AS discount_approved_by_name,
@@ -2335,6 +2342,10 @@ export function createApiRouter() {
           (s): Record<string, unknown> => ({
             ...s,
             title: String(s.title ?? ''),
+            converted_to_sale_id: s.converted_to_sale_id ? Number(s.converted_to_sale_id) : null,
+            converted_invoice_no: s.converted_invoice_no ? String(s.converted_invoice_no) : null,
+            source_quote_id: s.source_quote_id ? Number(s.source_quote_id) : null,
+            source_quote_no: s.source_quote_no ? String(s.source_quote_no) : null,
             refunded_total: roundMoney(Number(s.refunded_total ?? 0)),
             created_at: toIsoString(s.created_at),
             completed_at: toIsoStringOrNull(s.completed_at),
@@ -2342,7 +2353,13 @@ export function createApiRouter() {
           })
         )
         .filter((s) => {
-          if (status !== 'all' && s.status !== status) return false;
+          if (status !== 'all') {
+            if (status === 'quote') {
+              if (s.status !== 'quote' && s.status !== 'quote_completed') return false;
+            } else if (s.status !== status) {
+              return false;
+            }
+          }
           if (customerId && Number(s.customer_id) !== customerId) return false;
           const docDate = String(s.completed_at || s.created_at).slice(0, 10);
           if (dateFrom && docDate < dateFrom) return false;
@@ -2351,6 +2368,8 @@ export function createApiRouter() {
             const hay = [
               s.doc_no,
               s.invoice_no,
+              s.converted_invoice_no,
+              s.source_quote_no,
               s.title,
               s.customer_name,
               s.customer_account_no,
@@ -2572,26 +2591,41 @@ export function createApiRouter() {
         const completed = await withTransaction(async (client) => {
           let saleId: number;
           let existingSale:
-            | { id: number; status: string; customer_id: number; discount_approved_by: number | null; sale_discount: number }
+            | {
+                id: number;
+                doc_no: string;
+                status: string;
+                customer_id: number;
+                discount_approved_by: number | null;
+                sale_discount: number;
+                customer_order_no: string;
+                title: string;
+                notes: string;
+              }
             | undefined;
 
           if (paramId === 'new') {
             saleId = 0;
           } else {
-            saleId = Number(paramId);
+            const quoteId = Number(paramId);
             existingSale = await queryOne<{
               id: number;
+              doc_no: string;
               status: string;
               customer_id: number;
               discount_approved_by: number | null;
               sale_discount: number;
-            }>('SELECT * FROM sales WHERE id = $1', [saleId], client);
+              customer_order_no: string;
+              title: string;
+              notes: string;
+            }>('SELECT * FROM sales WHERE id = $1', [quoteId], client);
             if (!existingSale) {
               throw { status: 404, message: 'Quote not found.' };
             }
             if (existingSale.status !== 'quote') {
               throw { status: 400, message: 'This document is already completed or voided.' };
             }
+            saleId = 0;
           }
 
           let customerId = Number(req.body?.customer_id);
@@ -2604,7 +2638,7 @@ export function createApiRouter() {
             linesPayload = (
               await client.query<IncomingSaleLine>(
                 'SELECT item_id, qty, line_discount FROM sale_lines WHERE sale_id = $1',
-                [saleId]
+                [existingSale.id]
               )
             ).rows;
           }
@@ -2632,33 +2666,40 @@ export function createApiRouter() {
 
           const invoiceNo = await nextDocNumber(client, 'INV');
 
-          // Establish/update in 'quote' state, write final lines & payments,
-          // then transition status -> 'completed' so DB immutability triggers lock the sale permanently.
-          if (saleId === 0) {
-            const docNo = await nextDocNumber(client, 'QUOTE');
-            const inserted = await client.query<{ id: number }>(
-              `INSERT INTO sales (doc_no, status, invoice_no, customer_id, operator_id, customer_order_no, title, notes, sale_discount, discount_total, discount_approved_by, total, created_at)
-               VALUES ($1, 'quote', NULL, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
-               RETURNING id`,
-              [
-                docNo,
-                evaluated.customer.id,
-                req.user!.id,
-                String(req.body?.customer_order_no || '').trim(),
-                String(req.body?.title || '').trim(),
-                String(req.body?.notes || '').trim(),
-                evaluated.saleDiscount,
-                evaluated.discountTotal,
-                evaluated.discountApprovedBy,
-                evaluated.total,
-                now,
-              ]
-            );
-            saleId = Number(inserted.rows[0].id);
-          } else {
-            await client.query('DELETE FROM sale_lines WHERE sale_id = $1', [saleId]);
-            await client.query('DELETE FROM payments WHERE sale_id = $1', [saleId]);
-          }
+          // Create the invoice row in 'quote' state first so line/payment immutability triggers allow inserts,
+          // then transition it to 'completed'. If converting an existing quote, keep the original quote separate
+          // and mark it 'quote_completed' linked to the new invoice.
+          const resolvedOrderNo =
+            req.body?.customer_order_no !== undefined
+              ? String(req.body.customer_order_no).trim()
+              : existingSale?.customer_order_no || '';
+          const resolvedTitle =
+            req.body?.title !== undefined ? String(req.body.title).trim() : existingSale?.title || '';
+          const resolvedNotes =
+            req.body?.notes !== undefined ? String(req.body.notes).trim() : existingSale?.notes || '';
+
+          const docNo = existingSale ? invoiceNo : await nextDocNumber(client, 'QUOTE');
+          const inserted = await client.query<{ id: number }>(
+            `INSERT INTO sales (doc_no, status, invoice_no, customer_id, operator_id, customer_order_no, title, notes, sale_discount, discount_total, discount_approved_by, total, source_quote_id, source_quote_no, created_at)
+             VALUES ($1, 'quote', NULL, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+             RETURNING id`,
+            [
+              docNo,
+              evaluated.customer.id,
+              req.user!.id,
+              resolvedOrderNo,
+              resolvedTitle,
+              resolvedNotes,
+              evaluated.saleDiscount,
+              evaluated.discountTotal,
+              evaluated.discountApprovedBy,
+              evaluated.total,
+              existingSale ? existingSale.id : null,
+              existingSale ? existingSale.doc_no : null,
+              now,
+            ]
+          );
+          saleId = Number(inserted.rows[0].id);
 
           const lineEffectiveCosts = new Map<number, number | null>();
           for (const l of evaluated.computedLines) {
@@ -2702,6 +2743,22 @@ export function createApiRouter() {
             );
           }
 
+          if (existingSale) {
+            await client.query(
+              `INSERT INTO sale_comments (sale_id, author_id, body, created_at)
+               SELECT $1, author_id, body, created_at FROM sale_comments WHERE sale_id = $2`,
+              [saleId, existingSale.id]
+            );
+            await client.query(
+              `UPDATE sales
+               SET status = 'quote_completed',
+                   converted_to_sale_id = $1,
+                   completed_at = $2
+               WHERE id = $3`,
+              [saleId, now, existingSale.id]
+            );
+          }
+
           await client.query(
             `UPDATE sales
              SET status = 'completed', invoice_no = $1, customer_id = $2,
@@ -2714,9 +2771,9 @@ export function createApiRouter() {
             [
               invoiceNo,
               evaluated.customer.id,
-              req.body?.customer_order_no !== undefined ? String(req.body.customer_order_no).trim() : null,
-              req.body?.title !== undefined ? String(req.body.title).trim() : null,
-              req.body?.notes !== undefined ? String(req.body.notes).trim() : null,
+              resolvedOrderNo,
+              resolvedTitle,
+              resolvedNotes,
               evaluated.saleDiscount,
               evaluated.discountTotal,
               evaluated.discountApprovedBy,
@@ -2788,6 +2845,10 @@ export function createApiRouter() {
       }
       if (sale.status === 'void') {
         res.status(400).json({ error: 'This document is already voided.' });
+        return;
+      }
+      if (sale.status === 'quote_completed') {
+        res.status(400).json({ error: 'This quote was already converted to an invoice. Void the linked invoice instead.' });
         return;
       }
 

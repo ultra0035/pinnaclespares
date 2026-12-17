@@ -144,8 +144,12 @@ export interface SalePayment {
 export interface SaleDetail {
   id: number;
   doc_no: string;
-  status: 'quote' | 'completed' | 'void';
+  status: 'quote' | 'quote_completed' | 'completed' | 'void';
   invoice_no: string | null;
+  converted_to_sale_id?: number | null;
+  converted_invoice_no?: string | null;
+  source_quote_id?: number | null;
+  source_quote_no?: string | null;
   customer_id: number;
   customer_account_no: string;
   customer_name: string;
@@ -182,8 +186,12 @@ export interface SaleSummary {
   id: number;
   doc_no: string;
   invoice_no: string | null;
+  converted_to_sale_id?: number | null;
+  converted_invoice_no?: string | null;
+  source_quote_id?: number | null;
+  source_quote_no?: string | null;
   title?: string;
-  status: 'quote' | 'completed' | 'void';
+  status: 'quote' | 'quote_completed' | 'completed' | 'void';
   customer_id: number;
   customer_name: string;
   customer_account_no: string;

@@ -1007,13 +1007,13 @@ export function PosView({ initialQuoteId, onClearInitialQuote }: PosViewProps) {
             <div className="p-4 border-t border-gray-100 grid grid-cols-1 sm:grid-cols-3 gap-3 bg-gray-50/40">
               <div>
                 <label className="block text-xs font-medium text-gray-500 mb-1">
-                  Quote / invoice name (optional)
+                  Quote / invoice name or no. (optional)
                 </label>
                 <input
                   type="text"
                   value={docTitle}
                   onChange={(e) => setDocTitle(e.target.value)}
-                  placeholder="e.g. Boxer 150 Front Service"
+                  placeholder="e.g. Quote 001 or Boxer 150 Service"
                   className="w-full h-10 px-3 rounded-lg border border-gray-300 bg-white text-sm"
                 />
               </div>

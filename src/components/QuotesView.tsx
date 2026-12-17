@@ -21,7 +21,7 @@ export function QuotesView({ onOpenQuoteInPos, onNewQuote }: QuotesViewProps) {
   const [error, setError] = useState('');
 
   const [q, setQ] = useState('');
-  const [status, setStatus] = useState<'all' | 'quote' | 'completed' | 'void'>('all');
+  const [status, setStatus] = useState<'all' | 'quote' | 'quote_completed' | 'completed' | 'void'>('all');
   const [customerId, setCustomerId] = useState('');
   const [dateFrom, setDateFrom] = useState('');
   const [dateTo, setDateTo] = useState('');
@@ -283,17 +283,25 @@ export function QuotesView({ onOpenQuoteInPos, onNewQuote }: QuotesViewProps) {
 
         <div>
           <label className="block text-xs font-medium text-gray-500 mb-1">Status</label>
-          <div className="flex items-center bg-[#F4F6F3] p-1 rounded-lg h-11">
-            {(['all', 'quote', 'completed', 'void'] as const).map((s) => (
+          <div className="flex items-center bg-[#F4F6F3] p-1 rounded-lg h-11 overflow-x-auto">
+            {(
+              [
+                { id: 'all', label: 'All' },
+                { id: 'quote', label: 'Quotes' },
+                { id: 'quote_completed', label: 'Completed Quotes' },
+                { id: 'completed', label: 'Completed Sales' },
+                { id: 'void', label: 'Void' },
+              ] as const
+            ).map((s) => (
               <button
-                key={s}
+                key={s.id}
                 type="button"
-                onClick={() => setStatus(s)}
-                className={`px-3 py-1.5 text-xs font-medium rounded-md capitalize cursor-pointer ${
-                  status === s ? 'bg-white text-gray-900 shadow-xs' : 'text-gray-600 hover:text-gray-900'
+                onClick={() => setStatus(s.id)}
+                className={`px-3 py-1.5 text-xs font-medium rounded-md whitespace-nowrap cursor-pointer ${
+                  status === s.id ? 'bg-white text-gray-900 shadow-xs' : 'text-gray-600 hover:text-gray-900'
                 }`}
               >
-                {s}
+                {s.label}
               </button>
             ))}
           </div>
@@ -371,9 +379,23 @@ export function QuotesView({ onOpenQuoteInPos, onNewQuote }: QuotesViewProps) {
                   return (
                   <tr key={s.id} className="hover:bg-[#F4F6F3]/60">
                     <td className="py-3 px-4 font-mono text-xs whitespace-nowrap">
-                      <div className="font-semibold text-gray-900">{s.invoice_no || s.doc_no}</div>
-                      {s.title && <div className="font-sans text-[11px] font-medium text-[#0F766E]">{s.title}</div>}
-                      {s.invoice_no && <div className="text-[11px] text-gray-400">{s.doc_no}</div>}
+                      {s.title ? (
+                        <>
+                          <div className="font-sans text-sm font-semibold text-gray-900">{s.title}</div>
+                          <div className="text-[11px] text-gray-500">{s.invoice_no || s.doc_no}</div>
+                        </>
+                      ) : (
+                        <div className="font-semibold text-gray-900">{s.invoice_no || s.doc_no}</div>
+                      )}
+                      {s.status === 'quote_completed' && s.converted_invoice_no && (
+                        <div className="text-[11px] font-medium text-[#0F766E]">→ {s.converted_invoice_no}</div>
+                      )}
+                      {s.source_quote_no && (
+                        <div className="text-[11px] text-gray-400">From {s.source_quote_no}</div>
+                      )}
+                      {!s.source_quote_no && s.invoice_no && s.doc_no !== s.invoice_no && (
+                        <div className="text-[11px] text-gray-400">{s.doc_no}</div>
+                      )}
                     </td>
                     <td className="py-3 px-4 text-xs text-gray-600 tabular-nums whitespace-nowrap">
                       {formatDateTime(s.completed_at || s.created_at)}
@@ -385,15 +407,23 @@ export function QuotesView({ onOpenQuoteInPos, onNewQuote }: QuotesViewProps) {
                     <td className="py-3 px-4 text-gray-700">{s.operator_name}</td>
                     <td className="py-3 px-4">
                       <span
-                        className={`text-xs font-semibold capitalize ${
+                        className={`text-xs font-semibold ${
                           s.status === 'completed'
                             ? 'text-emerald-700'
-                            : s.status === 'void'
-                              ? 'text-red-700'
-                              : 'text-amber-700'
+                            : s.status === 'quote_completed'
+                              ? 'text-[#0F766E]'
+                              : s.status === 'void'
+                                ? 'text-red-700'
+                                : 'text-amber-700'
                         }`}
                       >
-                        {s.status}
+                        {s.status === 'completed'
+                          ? 'Completed Sale'
+                          : s.status === 'quote_completed'
+                            ? 'Completed Quote'
+                            : s.status === 'void'
+                              ? 'Void'
+                              : 'Open Quote'}
                       </span>
                       {refunded > 0 && (
                         <div className="text-[10px] font-semibold text-amber-700 mt-0.5">
@@ -450,7 +480,7 @@ export function QuotesView({ onOpenQuoteInPos, onNewQuote }: QuotesViewProps) {
                             <span>Refund</span>
                           </button>
                         )}
-                        {isManagerOrOwner && s.status !== 'void' && (
+                        {isManagerOrOwner && s.status !== 'void' && s.status !== 'quote_completed' && (
                           <button
                             type="button"
                             onClick={() => {
@@ -469,7 +499,7 @@ export function QuotesView({ onOpenQuoteInPos, onNewQuote }: QuotesViewProps) {
                             onClick={() =>
                               setDeleteTarget({
                                 title: 'Delete Document',
-                                targetName: `${s.invoice_no || s.doc_no} · ${s.customer_name}`,
+                                targetName: `${s.title ? `${s.title} (${s.invoice_no || s.doc_no})` : s.invoice_no || s.doc_no} · ${s.customer_name}`,
                                 endpoint: `/sales/${s.id}`,
                                 warningText:
                                   'Permanently deletes this quote/invoice, its lines, payments, comments, and linked refunds.',
@@ -504,11 +534,20 @@ export function QuotesView({ onOpenQuoteInPos, onNewQuote }: QuotesViewProps) {
             <div className="flex items-start justify-between gap-4">
               <div>
                 <h3 className="text-lg font-bold text-gray-900">
-                  {detailSale.invoice_no || detailSale.doc_no} · {detailSale.customer_name}
+                  {detailSale.title || detailSale.invoice_no || detailSale.doc_no} · {detailSale.customer_name}
                 </h3>
                 <p className="text-xs text-gray-500 mt-0.5">
-                  Status: <span className="capitalize font-medium text-gray-800">{detailSale.status}</span> · Total:{' '}
-                  <span className="font-mono font-semibold text-gray-900">{formatRand(detailSale.total)}</span>
+                  Ref: <span className="font-mono text-gray-700">{detailSale.invoice_no || detailSale.doc_no}</span> · Status:{' '}
+                  <span className="font-medium text-gray-800">
+                    {detailSale.status === 'completed'
+                      ? 'Completed Sale'
+                      : detailSale.status === 'quote_completed'
+                        ? `Completed Quote${detailSale.converted_invoice_no ? ` → ${detailSale.converted_invoice_no}` : ''}`
+                        : detailSale.status === 'void'
+                          ? 'Void'
+                          : 'Open Quote'}
+                  </span>{' '}
+                  · Total: <span className="font-mono font-semibold text-gray-900">{formatRand(detailSale.total)}</span>
                 </p>
               </div>
               <button
@@ -523,13 +562,13 @@ export function QuotesView({ onOpenQuoteInPos, onNewQuote }: QuotesViewProps) {
             <form onSubmit={handleSaveTitle} className="flex gap-2 items-end">
               <div className="flex-1">
                 <label className="block text-[11px] font-medium text-gray-600 mb-1">
-                  Quote / Invoice Name
+                  Quote / Invoice Name or No.
                 </label>
                 <input
                   type="text"
                   value={editTitle}
                   onChange={(e) => setEditTitle(e.target.value)}
-                  placeholder="e.g. Boxer 150 Front Rebuild"
+                  placeholder="e.g. Quote 001 or Boxer 150 Front Rebuild"
                   className="w-full h-9 px-3 rounded-lg border border-gray-300 text-xs"
                 />
               </div>
@@ -538,7 +577,7 @@ export function QuotesView({ onOpenQuoteInPos, onNewQuote }: QuotesViewProps) {
                 disabled={savingTitle}
                 className="h-9 px-3.5 rounded-lg border border-gray-300 bg-white hover:bg-gray-50 text-xs font-medium text-gray-800 cursor-pointer disabled:opacity-50"
               >
-                {savingTitle ? 'Saving...' : 'Save name'}
+                {savingTitle ? 'Saving...' : 'Save name / no.'}
               </button>
             </form>
 

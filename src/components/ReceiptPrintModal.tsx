@@ -116,7 +116,7 @@ export function ReceiptPrintModal({ sale: rawSale, refund, initialFormat, onClos
   const isCreditNote = Boolean(refund);
   const isInvoice = !isCreditNote && sale.status === 'completed';
   const isVoid = !isCreditNote && sale.status === 'void';
-  const isQuote = !isCreditNote && sale.status === 'quote';
+  const isQuote = !isCreditNote && (sale.status === 'quote' || sale.status === 'quote_completed');
 
   const docTitle = isCreditNote ? 'CREDIT NOTE' : isInvoice ? 'INVOICE' : isVoid ? 'VOIDED DOCUMENT' : 'QUOTATION';
   const docNumber = sale.invoice_no || sale.doc_no;
@@ -240,15 +240,26 @@ export function ReceiptPrintModal({ sale: rawSale, refund, initialFormat, onClos
                     <div className="text-[15px] font-bold tracking-wider text-black leading-none">
                       {docTitle}
                     </div>
-                    <div className="font-mono text-[15px] font-bold tabular-nums text-black mt-1">
-                      {docNumber}
-                    </div>
-                    {sale.title && (
-                      <div className="text-[11px] font-semibold text-black mt-0.5">{sale.title}</div>
+                    {sale.title ? (
+                      <>
+                        <div className="text-[15px] font-bold text-black mt-1">{sale.title}</div>
+                        <div className="font-mono text-[11px] tabular-nums text-gray-700 mt-0.5">
+                          Ref: {docNumber}
+                        </div>
+                      </>
+                    ) : (
+                      <div className="font-mono text-[15px] font-bold tabular-nums text-black mt-1">
+                        {docNumber}
+                      </div>
                     )}
-                    {sale.invoice_no && (
+                    {sale.status === 'quote_completed' && sale.converted_invoice_no && (
                       <div className="text-[10.5px] font-mono text-gray-700 mt-0.5">
-                        Quote Ref: {sale.doc_no}
+                        Completed → {sale.converted_invoice_no}
+                      </div>
+                    )}
+                    {(sale.source_quote_no || (sale.invoice_no && sale.doc_no !== sale.invoice_no)) && (
+                      <div className="text-[10.5px] font-mono text-gray-700 mt-0.5">
+                        Quote Ref: {sale.source_quote_no || sale.doc_no}
                       </div>
                     )}
                   </div>
@@ -541,11 +552,18 @@ export function ReceiptPrintModal({ sale: rawSale, refund, initialFormat, onClos
                 <div className="text-[13px] font-bold tracking-wider text-black">
                   {docTitle}
                 </div>
-                <div className="text-[14px] font-bold tabular-nums text-black mt-0.5">
-                  {docNumber}
-                </div>
-                {sale.invoice_no && (
-                  <div className="text-[10.5px] text-black">Quote: {sale.doc_no}</div>
+                {sale.title ? (
+                  <>
+                    <div className="text-[14px] font-bold text-black mt-0.5">{sale.title}</div>
+                    <div className="text-[11px] font-mono tabular-nums text-black">Ref: {docNumber}</div>
+                  </>
+                ) : (
+                  <div className="text-[14px] font-bold tabular-nums text-black mt-0.5">
+                    {docNumber}
+                  </div>
+                )}
+                {(sale.source_quote_no || (sale.invoice_no && sale.doc_no !== sale.invoice_no)) && (
+                  <div className="text-[10.5px] text-black">Quote: {sale.source_quote_no || sale.doc_no}</div>
                 )}
               </div>
 
